@@ -65,6 +65,8 @@ Assert-Has $r 'compromised-version' 'flat-cache@6.1.24' 'flat-cache 6.1.24 flagg
 Assert-Has $r 'compromised-version' 'file-entry-cache@11.1.6' 'file-entry-cache 11.1.6 flagged from the lockfile only'
 Assert-Has $r 'compromised-version' 'jaredwray/keyv' 'compromised Go module flagged from go.mod'
 Assert-Has $r 'ide-persistence' 'coding-agent config' 'Archon agent workflow referencing the payload detected'
+Assert-Has $r 'ide-persistence' 'cross-links the two config directories' 'cross-linked .claude -> .vscode dropper reference detected'
+Assert-Has $r 'publish-manifest' 'would ship the worm to the registry' 'files[] publishing the dropper plus a preinstall hook detected'
 if ($script:LastExit -eq 1) { Ok 'exit code 1 on an infected project' } else { Bad 'exit code 1 on an infected project' "got $($script:LastExit)" }
 
 Write-Output ''
@@ -84,6 +86,12 @@ foreach ($v in $variants.Keys) {
 }
 $r = Invoke-Scan (Join-Path $Cases 'lockfile-variants/pnpm')
 Assert-Has $r 'affected-family' '@onereach/sdk' 'pnpm lockfile: @onereach scope flagged as an affected family'
+
+Write-Output ''
+Write-Output '== 4b. folderOpen task carrying the campaign label'
+$r = Invoke-Scan (Join-Path $Cases 'folderopen-label')
+Assert-Has $r 'ide-persistence' 'Environment Setup' 'the campaign task label is named in the finding'
+Assert-Has $r 'ide-persistence' 'once the workspace is trusted' 'the finding states that workspace trust gates execution'
 
 Write-Output ''
 Write-Output '== 5b. application bundles'

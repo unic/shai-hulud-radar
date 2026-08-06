@@ -1,10 +1,11 @@
 # Shai-Hulud Radar — IoC set manifest
 # Fields: key|value
-ioc_set_version|2026.08.06-3
+ioc_set_version|2026.08.06-4
 campaign|Shai-Hulud: Here We Go Again (third wave)
 first_seen|2026-08-04
 covers|2025-09 Shai-Hulud v1, 2025-11 The Second Coming, 2026-08 Here We Go Again
 sources|https://www.aikido.dev/blog/keyv-and-friends-compromised-in-npm-supply-chain-attack
+sources|Unic internal IT advisory 2026-08-06 (cross-linked .claude and .vscode hooks, workspace-trust gating, 546 staging repositories)
 sources|https://research.jfrog.com/post/shai-hulud-is-back-august/
 sources|https://securitylabs.datadoghq.com/articles/npm-worm-compromises-popular-npm-packages/
 sources|https://github.com/Cobenian/shai-hulud-detect (legacy wave hashes and package list)

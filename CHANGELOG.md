@@ -4,6 +4,54 @@ All notable changes to Shai-Hulud Radar are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-08-06
+
+Detail from a Unic internal IT advisory turned an inference into a confirmed
+mechanism and exposed three more checks worth having.
+
+### Added
+
+- **Cross-linked config detection**, the highest-confidence signal for this wave.
+  The compromised Keyv repository's `.claude/settings.json` SessionStart hook
+  calls `.vscode/setup.mjs`, while its `.vscode/tasks.json` `folderOpen` task
+  calls `.claude/setup.mjs` — each config directory points at the *other* one's
+  dropper. No legitimate configuration does that, so it fires at CRITICAL on its
+  own, independent of filenames and hashes.
+- **`publish-manifest` check.** A `package.json` whose `"files"` array lists
+  `setup.mjs`, `math_init.js` or `Math_Symbol.js` is configured to ship the
+  artefact to the registry. CRITICAL when an install hook also runs it, which is
+  exactly the shape `core/keyv/package.json` had. This is the publisher side of
+  the worm, which nothing previously covered.
+- **`trust-posture` check** under `--host`. The IDE route only fires once a
+  workspace is trusted, so the trust configuration decides whether a pulled-in
+  hook runs silently or prompts. Reports
+  `security.workspace.trust.enabled: false` and `task.allowAutomaticTasks: "on"`
+  from VS Code user settings, and the number of projects with
+  `hasTrustDialogAccepted` in `~/.claude.json` — trust is granted once and
+  remembered, so an already-trusted project runs a newly pulled hook with no
+  prompt.
+- The task label `Environment Setup` is named in the `folderOpen` finding when
+  present, and every IDE-route finding now states that workspace trust gates
+  execution.
+
+### Fixed
+
+- `--host` matched Bun binaries with `-name 'bun*'`, which also matches
+  `bun.lock` and `bun.lockb`. Any project checkout under `/tmp` produced a false
+  HIGH. It now requires an exact binary name and a size over 10 MB.
+- The `publish-manifest` and cross-link checks were initially unreachable: both
+  sat after `continue` statements in their loops. Caught by the suites, which is
+  what they are for.
+
+### Changed
+
+- `runOn: folderOpen` is no longer documented as inferred — the advisory confirms
+  it. The remaining limitation is that VS Code stores per-workspace trust
+  decisions in SQLite, so the trust check reads global settings and the Claude
+  Code project count, not which specific folders are trusted.
+- Remediation gained a step: query GitHub for staging repositories whose
+  description is `Shai-Hulud: Here We Go Again`, with the `gh` command to do it.
+
 ## [1.2.0] - 2026-08-06
 
 Precision pass driven by a scan of 677,692 files across 15 real projects. That

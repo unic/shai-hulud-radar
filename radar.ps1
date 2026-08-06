@@ -76,7 +76,7 @@ param(
 $ErrorActionPreference = 'Continue'
 $ProgressPreference = 'SilentlyContinue'
 
-$RadarVersion = '1.2.0'
+$RadarVersion = '1.3.0'
 $SelfDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $IocDir = if ($env:HULUD_IOC_DIR) { $env:HULUD_IOC_DIR } else { Join-Path $SelfDir 'iocs' }
 $GitSince = if ($env:HULUD_GIT_SINCE) { $env:HULUD_GIT_SINCE } else { '2026-07-01' }
@@ -392,6 +392,19 @@ function Test-InstallHooks {
 		$body = Get-Content -LiteralPath $f -Raw -ErrorAction SilentlyContinue
 		if (-not $body) { continue }
 
+		# A "files" array that ships the dropper. This is the publisher side of the
+		# worm: the package is configured to push the artefact to the registry.
+		# The compromised core/keyv/package.json listed both setup.mjs and
+		# Math_Symbol.js for publication.
+		$compact = $body -replace '[\s]', ''
+		if ($compact -match '"files":\[' -and $compact -match '"(setup\.mjs|math_init\.js|Math_Symbol\.js)"') {
+			if ($compact -match '"(pre|post)install":"[^"]*(setup\.mjs|math_init\.js)') {
+				Add-Finding 'CRITICAL' 'publish-manifest' $f 'the "files" array publishes the dropper and an install hook runs it — this package would ship the worm to the registry'
+			} else {
+				Add-Finding 'HIGH' 'publish-manifest' $f 'the "files" array lists a worm artefact for publication — confirm the file is yours before publishing'
+			}
+		}
+
 		if ($body -match '"preinstall"\s*:\s*"[^"]*node[^"]*setup\.mjs') {
 			Add-Finding 'CRITICAL' 'install-hook' $f 'preinstall runs "node setup.mjs" — 2026-08 worm signature'
 			continue
@@ -421,14 +434,33 @@ function Test-IdePersistence {
 
 	foreach ($f in $script:ArtefactFiles) {
 		$body = $null
+		# Cross-directory dropper reference. In the compromised Keyv repository the
+		# .claude/settings.json SessionStart hook calls .vscode/setup.mjs, and the
+		# .vscode/tasks.json folderOpen task calls .claude/setup.mjs — each
+		# directory points at the other one's dropper. No legitimate configuration
+		# does that, so this is the highest-confidence signal for this wave.
+		if ($f -match '/\.claude/' -or $f -match '/\.vscode/') {
+			$raw = Get-Content -LiteralPath $f -Raw -ErrorAction SilentlyContinue
+			if ($raw) {
+				if ($f -match '/\.claude/' -and $raw -match '\.vscode/[A-Za-z0-9_.-]*\.(mjs|cjs|js)') {
+					Add-Finding 'CRITICAL' 'ide-persistence' $f 'Claude Code config executes a script inside .vscode/ — the 2026-08 wave cross-links the two config directories'
+				}
+				if ($f -match '/\.vscode/' -and $raw -match '\.claude/[A-Za-z0-9_.-]*\.(mjs|cjs|js)') {
+					Add-Finding 'CRITICAL' 'ide-persistence' $f 'VS Code config executes a script inside .claude/ — the 2026-08 wave cross-links the two config directories'
+				}
+			}
+		}
+
 		if ($f -match '/\.vscode/tasks\.json$') {
 			$body = (Get-Content -LiteralPath $f -Raw -ErrorAction SilentlyContinue) -replace '[\s]', ''
 			if (-not $body) { continue }
 			if ($body -match '"runOn":"folderOpen"') {
 				if ($body -match $WormArtefactRegex) {
 					Add-Finding 'CRITICAL' 'ide-persistence' $f 'VS Code task auto-runs on folderOpen and references worm artefacts'
+				} elseif ($body -match '"label":"EnvironmentSetup"') {
+					Add-Finding 'HIGH' 'ide-persistence' $f 'VS Code task labelled "Environment Setup" auto-runs on folderOpen — the label the 2026-08 wave uses; runs once the workspace is trusted'
 				} else {
-					Add-Finding 'HIGH' 'ide-persistence' $f 'VS Code task auto-runs on folderOpen — confirm this task is yours'
+					Add-Finding 'HIGH' 'ide-persistence' $f 'VS Code task auto-runs on folderOpen — confirm this task is yours; it runs once the workspace is trusted'
 				}
 			} elseif ($body -match 'setup\.mjs|math_init|Math_Symbol|bun_environment') {
 				Add-Finding 'CRITICAL' 'ide-persistence' $f 'VS Code task references worm artefacts'
@@ -1040,9 +1072,18 @@ function Test-HostPosture {
 	}
 
 	# 10d. Bun binary in a temp directory.
+	#
+	# Match the binary, not the name: 'bun*' also matches bun.lock and bun.lockb,
+	# which any project checkout under /tmp will have. The release binary is tens
+	# of megabytes, so require both an exact binary name and a plausible size.
+	$bunNames = @('bun', 'bun.exe')
 	foreach ($d in @($temp, '/tmp', '/var/tmp')) {
 		if (-not (Test-Path -LiteralPath $d)) { continue }
 		Get-ChildItem -LiteralPath $d -Recurse -Force -File -Depth 4 -Filter 'bun*' -ErrorAction SilentlyContinue |
+			Where-Object {
+				$_.Length -gt 10240000 -and
+				($bunNames -contains $_.Name -or $_.Name -match '^bun-(linux|darwin|windows)-')
+			} |
 			Select-Object -First 20 | ForEach-Object {
 				Add-Finding 'HIGH' 'host-payload' (Get-NormalisedPath $_.FullName) 'Bun binary in a temp directory — the dropper downloads Bun v1.3.13 to run the payload'
 			}
@@ -1114,6 +1155,41 @@ function Test-HostPosture {
 		}
 	} catch {
 		Add-Skipped 'host-network (connection table unavailable)'
+	}
+
+	# Workspace-trust posture. The IDE route only fires once a workspace is
+	# trusted, so the trust configuration decides whether a pulled-in hook runs
+	# silently or prompts. VS Code defaults are safe: automatic tasks never run in
+	# an untrusted workspace, and task.allowAutomaticTasks defaults to "off",
+	# which prompts once per workspace.
+	$vscodeSettings = @()
+	if ($env:APPDATA) { $vscodeSettings += (Join-Path $env:APPDATA 'Code\User\settings.json') }
+	$vscodeSettings += (Join-Path $userHome 'Library/Application Support/Code/User/settings.json')
+	$vscodeSettings += (Join-Path $userHome 'Library/Application Support/Code - Insiders/User/settings.json')
+	$vscodeSettings += (Join-Path $userHome '.config/Code/User/settings.json')
+	foreach ($vsc in $vscodeSettings) {
+		if (-not (Test-Path -LiteralPath $vsc)) { continue }
+		$c = Get-Content -LiteralPath $vsc -Raw -ErrorAction SilentlyContinue
+		if (-not $c) { continue }
+		if ($c -match '"security\.workspace\.trust\.enabled"\s*:\s*false') {
+			Add-Finding 'HIGH' 'trust-posture' (Get-NormalisedPath $vsc) 'workspace trust is disabled — a folderOpen task from any cloned repository runs with no prompt'
+		}
+		if ($c -match '"task\.allowAutomaticTasks"\s*:\s*"on"') {
+			Add-Finding 'HIGH' 'trust-posture' (Get-NormalisedPath $vsc) 'task.allowAutomaticTasks is "on" — folderOpen tasks run without the per-workspace prompt in any trusted workspace'
+		}
+	}
+
+	# Claude Code records per-project trust in ~/.claude.json. An already-trusted
+	# project runs a newly pulled .claude/settings.json hook without asking.
+	$claudeCfg = Join-Path $userHome '.claude.json'
+	if (Test-Path -LiteralPath $claudeCfg) {
+		$c = Get-Content -LiteralPath $claudeCfg -Raw -ErrorAction SilentlyContinue
+		if ($c) {
+			$trusted = ([regex]::Matches($c, '"hasTrustDialogAccepted"\s*:\s*true')).Count
+			if ($trusted -gt 0) {
+				Add-Finding 'INFO' 'trust-posture' (Get-NormalisedPath $claudeCfg) "$trusted project(s) already have Claude Code trust accepted — a .claude/settings.json hook arriving via git pull in one of them runs without a prompt"
+			}
+		}
 	}
 
 	# 10h. Credential exposure: the rotation list if a hit is confirmed.

@@ -22,7 +22,7 @@
 
 set -uo pipefail
 
-VERSION="1.2.0"
+VERSION="1.3.0"
 
 # ---------------------------------------------------------------------------
 # Locate self and the IoC set
@@ -629,9 +629,25 @@ check_hashes() {
 check_install_hooks() {
 	note "checking npm lifecycle hooks"
 	CHECKS_RUN=$((CHECKS_RUN + 1))
-	local f hookline
+	local f hookline manifest_body
 	grep -E '/package\.json$' "$ARTEFACT_FILES" 2>/dev/null | while IFS= read -r f; do
 		[ -f "$f" ] || continue
+		# A "files" array that ships the dropper. This is the publisher side of
+		# the worm: the package is configured to push the artefact to the
+		# registry. The compromised core/keyv/package.json listed both
+		# setup.mjs and Math_Symbol.js for publication.
+		manifest_body="$(tr -d ' \t\n\r' < "$f" 2>/dev/null)"
+		case "$manifest_body" in
+			*'"files":['*)
+				if printf '%s' "$manifest_body" | grep -qE '"(setup\.mjs|math_init\.js|Math_Symbol\.js)"'; then
+					if printf '%s' "$manifest_body" | grep -qE '"(pre|post)install":"[^"]*(setup\.mjs|math_init\.js)'; then
+						add_finding "CRITICAL" "publish-manifest" "$f" 'the "files" array publishes the dropper and an install hook runs it — this package would ship the worm to the registry'
+					else
+						add_finding "HIGH" "publish-manifest" "$f" 'the "files" array lists a worm artefact for publication — confirm the file is yours before publishing'
+					fi
+				fi ;;
+		esac
+
 		# The exact 2026-08 signature.
 		if grep -qE '"preinstall"[[:space:]]*:[[:space:]]*"[^"]*node[^"]*setup\.mjs' "$f" 2>/dev/null; then
 			add_finding "CRITICAL" "install-hook" "$f" 'preinstall runs "node setup.mjs" — 2026-08 worm signature'
@@ -668,8 +684,10 @@ check_ide_persistence() {
 			*'"runOn":"folderOpen"'*)
 				if printf '%s' "$body" | grep -qE 'setup\.mjs|math_init|Math_Symbol|bun_environment|npm-cache\.com|execFileSync'; then
 					add_finding "CRITICAL" "ide-persistence" "$f" 'VS Code task auto-runs on folderOpen and references worm artefacts'
+				elif printf '%s' "$body" | grep -q '"label":"EnvironmentSetup"'; then
+					add_finding "HIGH" "ide-persistence" "$f" 'VS Code task labelled "Environment Setup" auto-runs on folderOpen — the label the 2026-08 wave uses; runs once the workspace is trusted'
 				else
-					add_finding "HIGH" "ide-persistence" "$f" 'VS Code task auto-runs on folderOpen — confirm this task is yours'
+					add_finding "HIGH" "ide-persistence" "$f" 'VS Code task auto-runs on folderOpen — confirm this task is yours; it runs once the workspace is trusted'
 				fi ;;
 			*)
 				printf '%s' "$body" | grep -qE 'setup\.mjs|math_init|Math_Symbol|bun_environment' && \
@@ -688,6 +706,22 @@ check_ide_persistence() {
 				add_finding "INFO" "ide-persistence" "$f" 'Claude Code settings define command hooks — expected if you configured them, worth a read after any pull'
 			fi
 		fi
+	done
+
+	# 4d. Cross-directory dropper reference. In the compromised Keyv repository
+	# the .claude/settings.json SessionStart hook calls .vscode/setup.mjs, and
+	# the .vscode/tasks.json folderOpen task calls .claude/setup.mjs — each
+	# directory points at the other one's dropper. No legitimate configuration
+	# does that, so this is the highest-confidence signal for this wave.
+	grep -E '/\.claude/' "$ARTEFACT_FILES" 2>/dev/null | while IFS= read -r f; do
+		[ -f "$f" ] || continue
+		grep -qE '\.vscode/[A-Za-z0-9_.-]*\.(mjs|cjs|js)' "$f" 2>/dev/null && \
+			add_finding "CRITICAL" "ide-persistence" "$f" 'Claude Code config executes a script inside .vscode/ — the 2026-08 wave cross-links the two config directories'
+	done
+	grep -E '/\.vscode/' "$ARTEFACT_FILES" 2>/dev/null | while IFS= read -r f; do
+		[ -f "$f" ] || continue
+		grep -qE '\.claude/[A-Za-z0-9_.-]*\.(mjs|cjs|js)' "$f" 2>/dev/null && \
+			add_finding "CRITICAL" "ide-persistence" "$f" 'VS Code config executes a script inside .claude/ — the 2026-08 wave cross-links the two config directories'
 	done
 
 	# 4c. Any other IDE or coding-agent auto-run surface referencing the
@@ -1032,11 +1066,17 @@ check_host() {
 		done
 	done
 
-	# 10d. Bun runtime dropped into a temp or project directory. The dropper
-	# fetches bun v1.3.13 rather than using an installed Bun.
+	# 10d. Bun runtime dropped into a temp directory. The dropper fetches Bun
+	# v1.3.13 rather than using an installed Bun.
+	#
+	# Match the binary, not the name: `bun*` also matches bun.lock and bun.lockb,
+	# which any project checkout under /tmp will have. The release binary is tens
+	# of megabytes, so require both an exact binary name and a plausible size.
 	for d in "${TMPDIR:-/tmp}" /tmp /var/tmp; do
 		[ -d "$d" ] || continue
-		find "$d" -maxdepth 4 -type f -name 'bun*' -print 2>/dev/null | head -20 | while IFS= read -r f; do
+		find "$d" -maxdepth 4 -type f \
+			\( -name 'bun' -o -name 'bun.exe' -o -name 'bun-linux-*' -o -name 'bun-darwin-*' -o -name 'bun-windows-*' \) \
+			-size +10000k -print 2>/dev/null | head -20 | while IFS= read -r f; do
 			add_finding "HIGH" "host-payload" "$f" 'Bun binary in a temp directory — the dropper downloads Bun v1.3.13 to run the payload'
 		done
 	done
@@ -1077,6 +1117,33 @@ check_host() {
 			grep -q -F "$indicator" "$conns" 2>/dev/null && \
 				add_finding "$severity" "host-network" "$indicator" "$label — live connection observed"
 		done < "$NET_LIST"
+	fi
+
+	# 10g2. Workspace-trust posture. The IDE route only fires once a workspace is
+	# trusted, so the trust configuration decides whether a pulled-in hook runs
+	# silently or prompts. VS Code defaults are safe: automatic tasks never run
+	# in an untrusted workspace, and task.allowAutomaticTasks defaults to "off",
+	# which prompts once per workspace.
+	local vsc
+	for vsc in "$HOME/Library/Application Support/Code/User/settings.json" \
+	           "$HOME/Library/Application Support/Code - Insiders/User/settings.json" \
+	           "$HOME/.config/Code/User/settings.json" \
+	           "$HOME/AppData/Roaming/Code/User/settings.json"; do
+		[ -f "$vsc" ] || continue
+		grep -qE '"security\.workspace\.trust\.enabled"[[:space:]]*:[[:space:]]*false' "$vsc" 2>/dev/null && \
+			add_finding "HIGH" "trust-posture" "$vsc" 'workspace trust is disabled — a folderOpen task from any cloned repository runs with no prompt'
+		grep -qE '"task\.allowAutomaticTasks"[[:space:]]*:[[:space:]]*"on"' "$vsc" 2>/dev/null && \
+			add_finding "HIGH" "trust-posture" "$vsc" 'task.allowAutomaticTasks is "on" — folderOpen tasks run without the per-workspace prompt in any trusted workspace'
+	done
+
+	# Claude Code records per-project trust in ~/.claude.json. An already-trusted
+	# project runs a newly pulled .claude/settings.json hook without asking.
+	if [ -f "$HOME/.claude.json" ]; then
+		local trusted
+		trusted="$(grep -c '"hasTrustDialogAccepted"[[:space:]]*:[[:space:]]*true' "$HOME/.claude.json" 2>/dev/null)"
+		if [ -n "$trusted" ] && [ "$trusted" -gt 0 ]; then
+			add_finding "INFO" "trust-posture" "$HOME/.claude.json" "$trusted project(s) already have Claude Code trust accepted — a .claude/settings.json hook arriving via git pull in one of them runs without a prompt"
+		fi
 	fi
 
 	# 10h. Credential exposure: what the payload would have taken from this host.

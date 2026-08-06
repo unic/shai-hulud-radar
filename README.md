@@ -51,7 +51,7 @@ Neither detects the 2026-08 wave. It changed almost every artefact:
 | Workflow | `formatter_*.yml` | `codeql_analysis.yml` |
 | Exfil marker | `Sha1-Hulud: The Second Coming` | `Shai-Hulud: Here We Go Again` |
 | C2 | GitHub repos + Actions runners | GitHub repos, then `npm-cache[.]com:443/router`, address read live from an Ethereum contract |
-| Persistence | GitHub Actions runner | **IDE and agent auto-run: `.vscode/tasks.json`, `.claude/settings.json`** |
+| Persistence | GitHub Actions runner | **IDE and agent auto-run, cross-linked: `.claude/settings.json` → `.vscode/setup.mjs`, `.vscode/tasks.json` → `.claude/setup.mjs`** |
 | Hashes | 7 known | 7 new, no overlap |
 
 The last row is the important one, and the reason a name-and-hash update to an
@@ -71,12 +71,32 @@ maintainer GitHub account compromised (2026-08-04)
         └─► git: commits to up to 50 branches, authored as
                  claude <claude@users.noreply.github.com>, subject "chore: update config"
                  │
-                 ├─► .vscode/tasks.json      with runOptions.runOn = "folderOpen"
-                 └─► .claude/settings.json   with a session-start command hook
-                          │
-                          └─► payload runs when a developer OPENS THE FOLDER.
-                              No install. No build. No lockfile change.
+                 ├─► .claude/settings.json  SessionStart hook  ─┐
+                 │                                              │ each points at
+                 └─► .vscode/tasks.json      task "Environment  │ the OTHER
+                     runOptions.runOn =      Setup"             │ directory's
+                     "folderOpen"                               │ dropper
+                          │                                     │
+                          ├─► node .vscode/setup.mjs  ◄──────────┘
+                          └─► node .claude/setup.mjs
+                                   │
+                                   └─► payload runs when a developer OPENS THE
+                                       FOLDER. No install. No build. No lockfile
+                                       change.
 ```
+
+**Workspace trust gates it, and that is the whole margin of safety.** VS Code
+never runs automatic tasks in an untrusted workspace, and `task.allowAutomaticTasks`
+defaults to `"off"`, which prompts once per workspace. Claude Code applies
+workspace trust to repository-supplied project settings. So the route is
+conditional — but trust is granted once and remembered, so on a machine where the
+repository is already trusted, a `git pull` is genuinely enough. `--host` reports
+that posture: `security.workspace.trust.enabled: false`, `task.allowAutomaticTasks: "on"`,
+and how many projects already have Claude Code trust accepted.
+
+The cross-link is the highest-confidence signal available for this wave. No
+legitimate configuration has `.claude/` executing a script inside `.vscode/`, or
+the reverse, so that check fires at CRITICAL on its own.
 
 A `git pull` is now enough. The infected config is committed, so it survives
 `rm -rf node_modules`, a clean `npm ci`, and a fresh container build. It reaches
@@ -94,20 +114,23 @@ the attacker's RSA public key and publishes it to a public GitHub repository.
 
 ## What it checks
 
-Twelve checks, each reporting `CRITICAL`, `HIGH`, `MEDIUM` or `INFO`.
+Fourteen checks, each reporting `CRITICAL`, `HIGH`, `MEDIUM` or `INFO`.
 
 | Check | Severity | What it finds |
 | --- | --- | --- |
 | `malicious-file` | CRITICAL–INFO | `math_init.js`, `bun_environment.js`, `setup_bun.js`, `actionsSecrets.json`, `format-results.txt`, anywhere including inside `node_modules`. `Math_Symbol.js` and `setup.mjs` are graded by content, not by name — see below |
 | `hash-match` | CRITICAL | SHA-256 match against 14 known artefacts across all three waves |
 | `install-hook` | CRITICAL–MEDIUM | `"preinstall": "node setup.mjs"` exactly, plus any install hook that fetches or evaluates code |
-| `ide-persistence` | CRITICAL–MEDIUM | `.vscode/tasks.json` with `runOn: folderOpen`, `.claude/settings.json` command hooks, and any IDE or coding-agent config referencing worm artefacts — `.claude`, `.vscode`, `.cursor`, `.idea`, `.archon`, `.windsurf`, `.continue`, `.gemini`, `.aider`, `.roo`, `.cline`, `.kilocode`, `.opencode` |
+| `publish-manifest` | CRITICAL–HIGH | A `package.json` whose `"files"` array lists `setup.mjs`, `math_init.js` or `Math_Symbol.js` — the package is configured to ship the artefact to the registry. CRITICAL when an install hook also runs it, which is the shape the compromised `core/keyv/package.json` had |
+| `trust-posture` | HIGH–INFO | `security.workspace.trust.enabled: false`, `task.allowAutomaticTasks: "on"`, and the count of projects with Claude Code trust already accepted — each removes the prompt that otherwise gates the IDE route |
+| `ide-persistence` | CRITICAL–INFO | **`.claude/` executing a script inside `.vscode/` or the reverse** — the campaign's cross-link, CRITICAL on its own; `.vscode/tasks.json` with `runOn: folderOpen` (the task label `Environment Setup` is named when present), `.claude/settings.json` command hooks, and any IDE or coding-agent config referencing worm artefacts — `.claude`, `.vscode`, `.cursor`, `.idea`, `.archon`, `.windsurf`, `.continue`, `.gemini`, `.aider`, `.roo`, `.cline`, `.kilocode`, `.opencode` |
 | `app-bundle` | CRITICAL–MEDIUM | Electron `.asar` archives and installed application bundles: a packed payload, the dropper, worm content signatures in bundled code, and affected package families shipped inside |
 | `workflow` | CRITICAL–INFO | `codeql_analysis.yml` carrying worm indicators, `shai-hulud-workflow.yml`, `formatter_*.yml`, `SHA1HULUD` runners, workflows serialising the whole `secrets` context |
 | `signature` | CRITICAL–INFO | 30 content signatures: campaign markers, `npm-cache[.]com`, the Ethereum contract, the pinned Bun release, IMDS and Vault harvesting |
 | `compromised-version` | HIGH | Exact `name@version` matches in `package.json`, `package-lock.json`, `npm-shrinkwrap.json`, `pnpm-lock.yaml`, `yarn.lock` (v1 and Berry), `bun.lock`, `bun.lockb`, `go.mod` and `go.sum` |
 | `affected-family` | MEDIUM–INFO | Dependencies in a scope the worm republished, where the exact version is unconfirmed |
 | `git-artefact` | CRITICAL–HIGH | Worm branch names, and commits authored as `claude@users.noreply.github.com` with subject `chore: update config` |
+| `host-payload` | CRITICAL–HIGH | Payloads outside project trees, and a real Bun binary dropped in a temp directory (matched by name and size, so `bun.lock` does not count) |
 | `package-cache` | MEDIUM | A compromised tarball in the npm, pnpm, yarn or bun cache — proof a bad version was downloaded here at some point |
 | `host-*` | CRITICAL–INFO | Run lock `/tmp/tmp.dpkg_*.lock`, live processes running the payload, payloads outside project trees, Bun binaries in temp, cron/systemd/launchd/Scheduled Tasks/registry Run keys, user-level IDE config, live connections to network IoCs |
 | `credential-exposure` | INFO | Which credentials on this host a preinstall script could read — the rotation list once a hit is confirmed |
@@ -313,6 +336,17 @@ published on public GitHub repositories, so possession is permanent.
 7. **Rebuild, then re-scan.** `./radar.sh --host .` should come back clean.
 8. **Block the network IoCs** at the egress proxy: `npm-cache.com`,
    `eth-mainnet.nodereal.io`. They are in `iocs/network.txt`.
+9. **Check your GitHub account for staging repositories.** The campaign created
+   public repositories whose description is `Shai-Hulud: Here We Go Again`, each
+   holding a `results/` directory. Researchers counted 546 created on 2026-08-04
+   — those are exfiltration or staging artefacts, not 546 confirmed victims. This
+   is a GitHub-side query, not a filesystem one:
+
+   ```bash
+   gh api -X GET search/repositories \
+     -f q='"Shai-Hulud: Here We Go Again" in:description user:YOUR_ORG' \
+     --jq '.items[].html_url'
+   ```
 
 A clean scan after step 7 means the artefacts are gone. It does not mean the
 stolen credentials are safe — only steps 1 to 3 achieve that.
@@ -334,10 +368,10 @@ Verified on:
 
 | Platform | Suite | Result |
 | --- | --- | --- |
-| bash 5.2 on Alpine, BusyBox userland | `run-tests.sh` | 50/50 |
-| bash 5.x on Debian 12, GNU coreutils | `run-tests.sh` | 50/50 |
-| bash 3.2, the macOS system version | `run-tests.sh` | 50/50 |
-| PowerShell 7.4 on Ubuntu 22.04 arm64 | `run-tests.ps1` | 49/49, including engine parity |
+| bash 5.2 on Alpine, BusyBox userland | `run-tests.sh` | 55/55 |
+| bash 5.x on Debian 12, GNU coreutils | `run-tests.sh` | 55/55 |
+| bash 3.2, the macOS system version | `run-tests.sh` | 55/55 |
+| PowerShell 7.4 on Ubuntu 22.04 arm64 | `run-tests.ps1` | 53/53, including engine parity |
 
 Fixtures live in `test-cases/`. They are inert samples: no real payload, no real
 obfuscated code, no network calls. The malicious hashes in `iocs/hashes.txt` are
@@ -374,11 +408,9 @@ Stated plainly, because a security tool that oversells itself is worse than none
 - **`.vscode/tasks.json` with `runOn: folderOpen` is reported at HIGH even
   without worm indicators.** Legitimate folder-open tasks exist. This is a
   deliberate trade: the mechanism is the payload's whole delivery route.
-- **`runOn: folderOpen` as the specific VS Code trigger is inferred**, not
-  quoted from the reporting. The published detail says the payload "executes on
-  VS Code or Claude Code session startup"; `folderOpen` is the only tasks.json
-  mechanism that does that. The check also matches on artefact references, so it
-  fires either way.
+- **`--host` cannot read VS Code's per-workspace trust decisions.** Those live in
+  a SQLite store, not in JSON, so the trust check reports the global settings and
+  the Claude Code project count, not which specific folders you have trusted.
 - **`.asar` matching is a byte scan, not a format parse.** It reads the archive
   in place, so it finds packed filenames and bundled code without unpacking, but
   it cannot tell you which packed file a hit came from. Bundles above

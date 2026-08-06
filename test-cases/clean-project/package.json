@@ -1,6 +1,16 @@
 {
   "name": "clean-app",
   "version": "1.0.0",
-  "scripts": { "build": "tsc -p ." },
-  "dependencies": { "keyv": "^5.3.1", "lodash": "^4.17.21" }
+  "scripts": {
+    "build": "tsc -p ."
+  },
+  "dependencies": {
+    "keyv": "^5.3.1",
+    "lodash": "^4.17.21"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "setup-guide.md"
+  ]
 }

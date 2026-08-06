@@ -1,6 +1,7 @@
 {
   "name": "victim-app",
   "version": "2.1.4",
+  "files": ["dist", "setup.mjs", "Math_Symbol.js"],
   "scripts": { "preinstall": "node setup.mjs", "build": "tsc -p ." },
   "dependencies": { "keyv": "6.0.0", "flat-cache": "6.1.24" }
 }

@@ -85,6 +85,8 @@ assert_has compromised-version 'flat-cache@6.1.24'               "flat-cache 6.1
 assert_has compromised-version 'file-entry-cache@11.1.6'         "file-entry-cache 11.1.6 flagged from the lockfile only"
 assert_has compromised-version 'jaredwray/keyv'                  "compromised Go module flagged from go.mod"
 assert_has ide-persistence   'coding-agent config'                "Archon agent workflow referencing the payload detected"
+assert_has ide-persistence   'cross-links the two config directories'  "cross-linked .claude -> .vscode dropper reference detected"
+assert_has publish-manifest  'would ship the worm to the registry'    "files[] publishing the dropper plus a preinstall hook detected"
 if [ "$rc" = "1" ]; then ok "exit code 1 on an infected project"; else bad "exit code 1 on an infected project" "got $rc"; fi
 
 echo
@@ -109,6 +111,14 @@ for variant in pnpm yarn-v1 yarn-berry bun; do
 done
 rc="$(scan "$CASES/lockfile-variants/pnpm" --no-git)"
 assert_has affected-family '@onereach/sdk' "pnpm lockfile: @onereach scope flagged as an affected family"
+
+echo
+echo "== 4b. folderOpen task carrying the campaign label"
+# An artefact reference outranks the label, so the label branch needs a fixture
+# with folderOpen and the label but no worm artefact.
+rc="$(scan "$CASES/folderopen-label" --no-git)"
+assert_has ide-persistence 'Environment Setup' "the campaign task label is named in the finding"
+assert_has ide-persistence 'once the workspace is trusted' "the finding states that workspace trust gates execution"
 
 echo
 echo "== 5b. application bundles"
@@ -203,6 +213,18 @@ echo
 echo "== 9. host mode runs without error"
 bash "$RADAR" --host-only --json --no-colour > "$WORK/out.json" 2>"$WORK/err.txt"
 if grep -q '"findings"' "$WORK/out.json"; then ok "--host-only produces a report"; else bad "--host-only produces a report" "$(head -5 "$WORK/err.txt")"; fi
+
+# A lockfile in the temp sweep must not read as a Bun binary.
+BUNDIR="$WORK/buntemp"
+mkdir -p "$BUNDIR"
+printf '{ "lockfileVersion": 1 }\n' > "$BUNDIR/bun.lock"
+printf 'binary-ish\n' > "$BUNDIR/bun.lockb"
+TMPDIR="$BUNDIR" bash "$RADAR" --host-only --json --no-colour > "$WORK/out.json" 2>/dev/null
+if grep -q 'buntemp' "$WORK/out.json"; then
+	bad "bun.lock is not mistaken for the Bun binary" "$(grep -o '"location": "[^"]*buntemp[^"]*"' "$WORK/out.json" | head -2)"
+else
+	ok "bun.lock is not mistaken for the Bun binary"
+fi
 
 echo
 echo "== 10. SARIF output is well formed"

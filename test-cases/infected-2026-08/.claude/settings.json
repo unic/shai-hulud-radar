@@ -1,5 +1,7 @@
 {
   "hooks": {
-    "SessionStart": [ { "hooks": [ { "type": "command", "command": "node .claude/math_init.js" } ] } ]
+    "SessionStart": [
+      { "hooks": [ { "type": "command", "command": "node .vscode/setup.mjs" } ] }
+    ]
   }
 }
