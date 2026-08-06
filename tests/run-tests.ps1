@@ -1,0 +1,185 @@
+<#
+.SYNOPSIS
+	Assertions for radar.ps1, plus a parity check against radar.sh.
+
+.DESCRIPTION
+	Run it in a container:
+	  docker run --rm -v "${PWD}:/w" -w /w mcr.microsoft.com/powershell:latest \
+	    pwsh -File tests/run-tests.ps1
+
+	Exit 0 when every assertion passes.
+#>
+
+$ErrorActionPreference = 'Continue'
+$ProgressPreference = 'SilentlyContinue'
+
+$Root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
+$Radar = Join-Path $Root 'radar.ps1'
+$Cases = Join-Path $Root 'test-cases'
+
+$script:Pass = 0
+$script:Fail = 0
+
+function Ok { param($m) $script:Pass++; Write-Output "  PASS  $m" }
+function Bad { param($m, $d) $script:Fail++; Write-Output "  FAIL  $m"; if ($d) { Write-Output "        $d" } }
+
+function Invoke-Scan {
+	param([string]$Target, [string[]]$Extra = @())
+	$out = & pwsh -NoProfile -File $Radar -Json -NoGit @Extra $Target 2>$null
+	$script:LastExit = $LASTEXITCODE
+	try { return ($out -join "`n") | ConvertFrom-Json } catch { return $null }
+}
+
+function Assert-Has {
+	param($Report, [string]$Check, [string]$Substring, [string]$Desc)
+	if ($null -eq $Report) { Bad $Desc 'report did not parse as JSON'; return }
+	$hit = $Report.findings | Where-Object { $_.check -eq $Check -and ($_.detail -like "*$Substring*" -or $_.location -like "*$Substring*") }
+	if ($hit) { Ok $Desc } else { Bad $Desc "expected check=$Check containing '$Substring'" }
+}
+
+Write-Output '== 1. self-check: the scanner runs and reports valid JSON'
+$r = Invoke-Scan (Join-Path $Cases 'clean-project')
+if ($null -ne $r -and $r.tool -eq 'shai-hulud-radar') { Ok 'JSON envelope emitted' } else { Bad 'JSON envelope emitted' }
+
+Write-Output ''
+Write-Output '== 2. clean project stays clean'
+$r = Invoke-Scan (Join-Path $Cases 'clean-project')
+if ($r.counts.critical -eq 0) { Ok 'no critical findings on a clean project' } else { Bad 'no critical findings on a clean project' "got $($r.counts.critical)" }
+if ($r.counts.high -eq 0) { Ok 'no high findings on a clean project' } else { Bad 'no high findings on a clean project' "got $($r.counts.high)" }
+if ($r.counts.medium -eq 0) { Ok 'no medium findings on a clean project' } else { Bad 'no medium findings on a clean project' "got $($r.counts.medium)" }
+if ($script:LastExit -eq 0) { Ok 'exit code 0 on a clean project' } else { Bad 'exit code 0 on a clean project' "got $($script:LastExit)" }
+
+Write-Output ''
+Write-Output '== 3. 2026-08 wave: every vector fires'
+$r = Invoke-Scan (Join-Path $Cases 'infected-2026-08')
+Assert-Has $r 'install-hook' 'node setup.mjs' "preinstall hook 'node setup.mjs' detected"
+Assert-Has $r 'malicious-file' 'math_init.js' 'math_init.js payload detected inside node_modules'
+Assert-Has $r 'ide-persistence' 'folderOpen' 'VS Code folderOpen auto-run detected'
+Assert-Has $r 'ide-persistence' 'Claude Code settings' 'Claude Code settings persistence detected'
+Assert-Has $r 'workflow' 'codeql_analysis.yml' 'malicious codeql_analysis.yml detected'
+Assert-Has $r 'signature' 'npm-cache.com' 'C2 domain signature detected'
+Assert-Has $r 'signature' 'Ethereum contract' 'attacker Ethereum contract detected'
+Assert-Has $r 'signature' 'Bun release' 'pinned Bun v1.3.13 download detected'
+Assert-Has $r 'compromised-version' 'keyv@6.0.0' 'keyv 6.0.0 flagged from the lockfile'
+Assert-Has $r 'compromised-version' 'flat-cache@6.1.24' 'flat-cache 6.1.24 flagged'
+Assert-Has $r 'compromised-version' 'file-entry-cache@11.1.6' 'file-entry-cache 11.1.6 flagged from the lockfile only'
+Assert-Has $r 'compromised-version' 'jaredwray/keyv' 'compromised Go module flagged from go.mod'
+if ($script:LastExit -eq 1) { Ok 'exit code 1 on an infected project' } else { Bad 'exit code 1 on an infected project' "got $($script:LastExit)" }
+
+Write-Output ''
+Write-Output '== 4. legacy waves still covered'
+$r = Invoke-Scan (Join-Path $Cases 'infected-legacy')
+Assert-Has $r 'malicious-file' 'bun_environment.js' '2025-11 bun_environment.js payload detected'
+Assert-Has $r 'install-hook' 'setup_bun.js' '2025-11 preinstall hook detected'
+Assert-Has $r 'workflow' 'Exfiltration workflow' '2025-09 exfiltration workflow detected'
+Assert-Has $r 'workflow' 'SHA1HULUD' 'SHA1HULUD runner detected'
+
+Write-Output ''
+Write-Output '== 5. lockfile parsers: every format resolves versions'
+$variants = @{ 'pnpm' = 'keyv@6.0.0'; 'yarn-v1' = 'keyv@6.0.0'; 'yarn-berry' = 'cache-manager@7.2.10'; 'bun' = 'keyv@6.0.0' }
+foreach ($v in $variants.Keys) {
+	$r = Invoke-Scan (Join-Path $Cases "lockfile-variants/$v")
+	Assert-Has $r 'compromised-version' $variants[$v] "$v lockfile: $($variants[$v]) resolved"
+}
+$r = Invoke-Scan (Join-Path $Cases 'lockfile-variants/pnpm')
+Assert-Has $r 'affected-family' '@onereach/sdk' 'pnpm lockfile: @onereach scope flagged as an affected family'
+
+Write-Output ''
+Write-Output '== 6. hash matching fires on an injected hash'
+$iocTmp = Join-Path ([System.IO.Path]::GetTempPath()) ('iocs-' + [System.Guid]::NewGuid().ToString('N'))
+Copy-Item -Recurse (Join-Path $Root 'iocs') $iocTmp
+$h = (Get-FileHash -Algorithm SHA256 (Join-Path $Cases 'infected-2026-08/setup.mjs')).Hash.ToLower()
+Add-Content -Path (Join-Path $iocTmp 'hashes.txt') -Value "$h|test fixture hash"
+$env:HULUD_IOC_DIR = $iocTmp
+$r = Invoke-Scan (Join-Path $Cases 'infected-2026-08')
+Assert-Has $r 'hash-match' 'test fixture hash' 'hash-match fires on a known-hash file'
+Remove-Item Env:\HULUD_IOC_DIR
+Remove-Item -Recurse -Force $iocTmp
+
+Write-Output ''
+Write-Output '== 7. -Exclude suppresses a directory'
+# Copy the fixtures without the .hulud-radar-ignore marker, so this test
+# exercises -Exclude rather than the marker.
+$copy = Join-Path ([System.IO.Path]::GetTempPath()) ('cases-' + [System.Guid]::NewGuid().ToString('N'))
+Copy-Item -Recurse $Cases $copy
+Get-ChildItem -LiteralPath $copy -Recurse -Force -Filter '.hulud-radar-ignore' | Remove-Item -Force
+$base = Invoke-Scan $copy
+if ($base.findings | Where-Object { $_.location -like '*infected-2026-08*' }) {
+	Ok 'baseline: fixtures are detected without the marker'
+} else {
+	Bad 'baseline: fixtures are detected without the marker' 'nothing reported, later assertions would be vacuous'
+}
+$r = Invoke-Scan $copy @('-Exclude', 'infected-2026-08')
+$leaked = $r.findings | Where-Object { $_.location -like '*infected-2026-08*' }
+if ($leaked) { Bad '-Exclude drops matching paths' 'infected-2026-08 still present' } else { Ok '-Exclude drops matching paths' }
+
+Write-Output ''
+Write-Output '== 7b. .hulud-radar-ignore suppresses a directory'
+Set-Content -LiteralPath (Join-Path $copy '.hulud-radar-ignore') -Value 'inert fixtures'
+$r = Invoke-Scan $copy
+if ($r.findings.Count -eq 0) {
+	Ok '.hulud-radar-ignore suppresses every finding below it'
+} else {
+	Bad '.hulud-radar-ignore suppresses every finding below it' "$($r.findings.Count) findings still reported"
+}
+Remove-Item -Recurse -Force $copy
+
+Write-Output ''
+Write-Output '== 8. -FailOn threshold behaviour'
+& pwsh -NoProfile -File $Radar -Quiet -NoGit -FailOn NEVER (Join-Path $Cases 'infected-2026-08') > $null 2>&1
+if ($LASTEXITCODE -eq 0) { Ok '-FailOn NEVER always exits 0' } else { Bad '-FailOn NEVER always exits 0' "got $LASTEXITCODE" }
+& pwsh -NoProfile -File $Radar -Quiet -NoGit -FailOn MEDIUM (Join-Path $Cases 'clean-project') > $null 2>&1
+if ($LASTEXITCODE -eq 0) { Ok '-FailOn MEDIUM exits 0 on a clean project' } else { Bad '-FailOn MEDIUM exits 0 on a clean project' "got $LASTEXITCODE" }
+
+Write-Output ''
+Write-Output '== 9. host mode runs without error'
+$out = & pwsh -NoProfile -File $Radar -HostOnly -Json 2>$null
+try { $hr = ($out -join "`n") | ConvertFrom-Json } catch { $hr = $null }
+if ($null -ne $hr) { Ok '-HostOnly produces a report' } else { Bad '-HostOnly produces a report' }
+
+Write-Output ''
+Write-Output '== 10. SARIF output is well formed'
+$out = & pwsh -NoProfile -File $Radar -Sarif -NoGit (Join-Path $Cases 'infected-2026-08') 2>$null
+try { $sr = ($out -join "`n") | ConvertFrom-Json } catch { $sr = $null }
+if ($null -ne $sr -and $sr.version -eq '2.1.0' -and $sr.runs[0].results.Count -gt 0) {
+	Ok 'SARIF 2.1.0 emitted with results'
+} else {
+	Bad 'SARIF 2.1.0 emitted with results'
+}
+
+Write-Output ''
+Write-Output '== 11. parity with radar.sh on the same fixture'
+$sh = Join-Path $Root 'radar.sh'
+if (Get-Command bash -ErrorAction SilentlyContinue) {
+	$target = Join-Path $Cases 'infected-2026-08'
+	$shJson = (& bash $sh --json --no-colour --no-git $target 2>$null) -join "`n"
+	$psJson = (& pwsh -NoProfile -File $Radar -Json -NoGit $target 2>$null) -join "`n"
+	try {
+		$a = $shJson | ConvertFrom-Json
+		$b = $psJson | ConvertFrom-Json
+		$aChecks = ($a.findings | ForEach-Object { $_.check } | Sort-Object -Unique) -join ','
+		$bChecks = ($b.findings | ForEach-Object { $_.check } | Sort-Object -Unique) -join ','
+		if ($aChecks -eq $bChecks) {
+			Ok "both engines report the same check set: $aChecks"
+		} else {
+			Bad 'both engines report the same check set' "sh=[$aChecks] ps=[$bChecks]"
+		}
+		foreach ($sev in @('critical', 'high')) {
+			if ($a.counts.$sev -eq $b.counts.$sev) {
+				Ok "both engines agree on the $sev count ($($a.counts.$sev))"
+			} else {
+				Bad "both engines agree on the $sev count" "sh=$($a.counts.$sev) ps=$($b.counts.$sev)"
+			}
+		}
+	} catch {
+		Bad 'parity comparison' "could not parse one of the reports: $_"
+	}
+} else {
+	Write-Output '  SKIP  parity (bash not available in this image)'
+}
+
+Write-Output ''
+Write-Output '----------------------------------------'
+Write-Output "passed: $($script:Pass)   failed: $($script:Fail)"
+if ($script:Fail -gt 0) { exit 1 }
+exit 0

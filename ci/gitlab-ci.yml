@@ -1,0 +1,26 @@
+# Shai-Hulud Radar gate for GitLab CI.
+# Include it from your .gitlab-ci.yml:
+#
+#   include:
+#     - remote: 'https://raw.githubusercontent.com/unic/shai-hulud-radar/main/ci/gitlab-ci.yml'
+
+shai-hulud-radar:
+  stage: test
+  image: alpine:3.20
+  before_script:
+    - apk add --no-cache bash git curl
+    - git clone --depth 1 https://github.com/unic/shai-hulud-radar.git /tmp/radar
+    - /tmp/radar/radar.sh --update || true
+  script:
+    - /tmp/radar/radar.sh --no-colour --fail-on HIGH "$CI_PROJECT_DIR"
+  after_script:
+    - /tmp/radar/radar.sh --json --fail-on NEVER "$CI_PROJECT_DIR" > radar-report.json || true
+  artifacts:
+    when: always
+    paths:
+      - radar-report.json
+    expire_in: 30 days
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH
+    - if: $CI_PIPELINE_SOURCE == "schedule"

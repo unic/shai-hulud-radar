@@ -1,0 +1,69 @@
+# Recurring cluster-side scan.
+#
+# Mounts the workspace you want watched (a PVC holding a deployed application,
+# or a hostPath on a build node) and scans it on a schedule. The pod runs the
+# scanner image from deploy/Dockerfile, which carries no Node.js runtime, so a
+# payload it finds cannot execute.
+#
+#   kubectl apply -f deploy/k8s-cronjob.yaml
+#   kubectl -n security logs -l app=shai-hulud-radar --tail=200
+
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: shai-hulud-radar
+  namespace: security
+  labels:
+    app: shai-hulud-radar
+spec:
+  schedule: "17 5 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 5
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      template:
+        metadata:
+          labels:
+            app: shai-hulud-radar
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            fsGroup: 65532
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: radar
+              image: ghcr.io/unic/shai-hulud-radar:latest
+              imagePullPolicy: IfNotPresent
+              args: ["--json", "--no-git", "--fail-on", "HIGH", "/scan"]
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              resources:
+                requests:
+                  cpu: 100m
+                  memory: 128Mi
+                limits:
+                  cpu: "1"
+                  memory: 512Mi
+              volumeMounts:
+                - name: workspace
+                  mountPath: /scan
+                  readOnly: true
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: workspace
+              persistentVolumeClaim:
+                claimName: app-workspace
+                readOnly: true
+            - name: tmp
+              emptyDir:
+                sizeLimit: 256Mi

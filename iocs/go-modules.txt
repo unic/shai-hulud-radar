@@ -1,0 +1,8 @@
+# Compromised Go modules. The 2026-08 wave reached the Go proxy through the same
+# maintainer's GitHub repositories, so go.mod / go.sum need checking too.
+# Fields: module:version
+github.com/jaredwray/keyv:v6.0.1+incompatible
+github.com/jaredwray/keyv:v6.0.2-0.20260804114834-c9627446c233+incompatible
+github.com/jaredwray/cacheable:v0.0.0-20260804100608-893f73f5082d
+github.com/jaredwray/ecto:v5.0.1+incompatible
+github.com/jaredwray/ecto:v5.0.2-0.20260804102746-5687c7ba63eb+incompatible

@@ -1,0 +1,6 @@
+{
+  "name": "victim-app",
+  "version": "2.1.4",
+  "scripts": { "preinstall": "node setup.mjs", "build": "tsc -p ." },
+  "dependencies": { "keyv": "6.0.0", "flat-cache": "6.1.24" }
+}

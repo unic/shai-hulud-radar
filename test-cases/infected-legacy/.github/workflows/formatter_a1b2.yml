@@ -1,0 +1,6 @@
+name: formatter
+on: [push]
+jobs:
+  f:
+    runs-on: SHA1HULUD
+    steps: [ { run: "echo hi" } ]

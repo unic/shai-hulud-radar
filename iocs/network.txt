@@ -1,0 +1,6 @@
+# Network indicators, for host/runtime mode and for firewall blocklists.
+# Fields: indicator|type|severity|label
+npm-cache.com|domain|CRITICAL|Fallback C2 (registered 2026-05-22, no legitimate use)
+eth-mainnet.nodereal.io|domain|HIGH|Ethereum RPC used to resolve the rotating C2 domain
+169.254.169.254|ip|MEDIUM|EC2 IMDS — expected on EC2, suspicious inside a build container
+169.254.170.2|ip|MEDIUM|ECS task metadata — suspicious outside ECS

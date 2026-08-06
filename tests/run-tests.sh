@@ -1,0 +1,178 @@
+#!/usr/bin/env bash
+#
+# run-tests.sh — assertions for radar.sh against the fixtures in test-cases/.
+#
+# Run it inside a container. It needs no network and installs nothing.
+#   docker run --rm -v "$PWD:/w" -w /w alpine:3.20 sh -c 'apk add -q bash git && tests/run-tests.sh'
+#
+# Exit 0 when every assertion passes.
+
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+RADAR="$ROOT/radar.sh"
+CASES="$ROOT/test-cases"
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+
+PASS=0
+FAIL=0
+
+ok()   { PASS=$((PASS + 1)); printf '  PASS  %s\n' "$1"; }
+bad()  { FAIL=$((FAIL + 1)); printf '  FAIL  %s\n' "$1"; [ -n "${2:-}" ] && printf '        %s\n' "$2"; }
+
+# scan PATH [EXTRA_ARGS...] -> writes $WORK/out.json, echoes the exit code
+scan() {
+	local target="$1"; shift
+	bash "$RADAR" --json --no-colour "$@" "$target" > "$WORK/out.json" 2>"$WORK/err.txt"
+	echo $?
+}
+
+# assert_has CHECK DETAIL_SUBSTRING DESCRIPTION
+assert_has() {
+	if grep -q "\"check\": \"$1\"" "$WORK/out.json" && grep -q -- "$2" "$WORK/out.json"; then
+		ok "$3"
+	else
+		bad "$3" "expected check=$1 containing '$2'"
+	fi
+}
+
+assert_count() {
+	# assert_count SEVERITY_KEY EXPECTED DESCRIPTION
+	local got
+	got="$(sed -n 's/.*"'"$1"'": \([0-9]*\).*/\1/p' "$WORK/out.json" | head -1)"
+	if [ "$got" = "$2" ]; then ok "$3"; else bad "$3" "expected $2, got ${got:-none}"; fi
+}
+
+assert_absent() {
+	if grep -q "\"check\": \"$1\"" "$WORK/out.json"; then
+		bad "$3" "check=$1 should not fire"
+	else
+		ok "$3"
+	fi
+}
+
+echo "== 1. self-check: the scanner runs and reports valid JSON"
+rc="$(scan "$CASES/clean-project" --no-git)"
+if grep -q '"tool": "shai-hulud-radar"' "$WORK/out.json"; then ok "JSON envelope emitted"; else bad "JSON envelope emitted" "$(head -5 "$WORK/err.txt")"; fi
+
+echo
+echo "== 2. clean project stays clean"
+rc="$(scan "$CASES/clean-project" --no-git)"
+assert_count critical 0 "no critical findings on a clean project"
+assert_count high 0 "no high findings on a clean project"
+assert_count medium 0 "no medium findings on a clean project"
+if [ "$rc" = "0" ]; then ok "exit code 0 on a clean project"; else bad "exit code 0 on a clean project" "got $rc"; fi
+
+echo
+echo "== 3. 2026-08 wave: every vector fires"
+rc="$(scan "$CASES/infected-2026-08" --no-git)"
+assert_has install-hook      'node setup.mjs'                    "preinstall hook 'node setup.mjs' detected"
+assert_has malicious-file    'math_init.js'                      "math_init.js payload detected inside node_modules"
+assert_has ide-persistence   'folderOpen'                        "VS Code folderOpen auto-run detected"
+assert_has ide-persistence   'Claude Code settings'              "Claude Code settings persistence detected"
+assert_has workflow          'codeql_analysis.yml'               "malicious codeql_analysis.yml detected"
+assert_has signature         'npm-cache.com'                     "C2 domain signature detected"
+assert_has signature         'Ethereum contract'                 "attacker Ethereum contract detected"
+assert_has signature         'Bun release'                       "pinned Bun v1.3.13 download detected"
+assert_has compromised-version 'keyv@6.0.0'                      "keyv 6.0.0 flagged from the lockfile"
+assert_has compromised-version 'flat-cache@6.1.24'               "flat-cache 6.1.24 flagged"
+assert_has compromised-version 'file-entry-cache@11.1.6'         "file-entry-cache 11.1.6 flagged from the lockfile only"
+assert_has compromised-version 'jaredwray/keyv'                  "compromised Go module flagged from go.mod"
+if [ "$rc" = "1" ]; then ok "exit code 1 on an infected project"; else bad "exit code 1 on an infected project" "got $rc"; fi
+
+echo
+echo "== 4. legacy waves still covered"
+rc="$(scan "$CASES/infected-legacy" --no-git)"
+assert_has malicious-file  'bun_environment.js'      "2025-11 bun_environment.js payload detected"
+assert_has install-hook    'setup_bun.js'            "2025-11 preinstall hook detected"
+assert_has workflow        'Exfiltration workflow'   "2025-09 exfiltration workflow detected"
+assert_has workflow        'SHA1HULUD'               "SHA1HULUD runner detected"
+
+echo
+echo "== 5. lockfile parsers: every format resolves versions"
+for variant in pnpm yarn-v1 yarn-berry bun; do
+	rc="$(scan "$CASES/lockfile-variants/$variant" --no-git)"
+	case "$variant" in
+		pnpm)       want='keyv@6.0.0' ;;
+		yarn-v1)    want='keyv@6.0.0' ;;
+		yarn-berry) want='cache-manager@7.2.10' ;;
+		bun)        want='keyv@6.0.0' ;;
+	esac
+	assert_has compromised-version "$want" "$variant lockfile: $want resolved"
+done
+rc="$(scan "$CASES/lockfile-variants/pnpm" --no-git)"
+assert_has affected-family '@onereach/sdk' "pnpm lockfile: @onereach scope flagged as an affected family"
+
+echo
+echo "== 6. hash matching fires on an injected hash"
+IOC_TMP="$WORK/iocs"
+cp -R "$ROOT/iocs" "$IOC_TMP"
+if command -v sha256sum >/dev/null 2>&1; then H="$(sha256sum "$CASES/infected-2026-08/setup.mjs" | awk '{print $1}')"
+elif command -v shasum >/dev/null 2>&1; then H="$(shasum -a 256 "$CASES/infected-2026-08/setup.mjs" | awk '{print $1}')"
+else H=""; fi
+if [ -n "$H" ]; then
+	printf '%s|test fixture hash\n' "$H" >> "$IOC_TMP/hashes.txt"
+	HULUD_IOC_DIR="$IOC_TMP" bash "$RADAR" --json --no-colour --no-git "$CASES/infected-2026-08" > "$WORK/out.json" 2>/dev/null
+	assert_has hash-match 'test fixture hash' "hash-match fires on a known-hash file"
+else
+	echo "  SKIP  hash-match (no sha256 tool)"
+fi
+
+echo
+echo "== 7. --exclude suppresses a directory"
+# Copy the fixtures without the .hulud-radar-ignore marker, so this test
+# exercises --exclude rather than the marker.
+COPY="$WORK/cases"
+mkdir -p "$COPY"
+cp -R "$CASES/." "$COPY/"
+find "$COPY" -name '.hulud-radar-ignore' -delete 2>/dev/null
+bash "$RADAR" --json --no-colour --no-git "$COPY" > "$WORK/base.json" 2>/dev/null
+if grep -q 'infected-2026-08' "$WORK/base.json"; then
+	ok "baseline: fixtures are detected without the marker"
+else
+	bad "baseline: fixtures are detected without the marker" "nothing reported, later assertions would be vacuous"
+fi
+bash "$RADAR" --json --no-colour --no-git --exclude infected-2026-08 "$COPY" > "$WORK/out.json" 2>/dev/null
+if grep -q 'infected-2026-08' "$WORK/out.json"; then
+	bad "--exclude drops matching paths" "infected-2026-08 still present in the report"
+else
+	ok "--exclude drops matching paths"
+fi
+
+echo
+echo "== 7b. .hulud-radar-ignore suppresses a directory"
+printf 'inert fixtures\n' > "$COPY/.hulud-radar-ignore"
+bash "$RADAR" --json --no-colour --no-git "$COPY" > "$WORK/out.json" 2>/dev/null
+if grep -q '"findings": \[$' "$WORK/out.json" && ! grep -q 'infected-2026-08' "$WORK/out.json"; then
+	ok ".hulud-radar-ignore suppresses every finding below it"
+else
+	bad ".hulud-radar-ignore suppresses every finding below it" "$(grep -c 'infected-2026-08' "$WORK/out.json") paths still reported"
+fi
+
+echo
+echo "== 8. --fail-on threshold behaviour"
+bash "$RADAR" --no-colour --quiet --no-git --fail-on NEVER "$CASES/infected-2026-08" >/dev/null 2>&1
+[ $? = 0 ] && ok "--fail-on NEVER always exits 0" || bad "--fail-on NEVER always exits 0"
+bash "$RADAR" --no-colour --quiet --no-git --fail-on MEDIUM "$CASES/clean-project" >/dev/null 2>&1
+[ $? = 0 ] && ok "--fail-on MEDIUM exits 0 on a clean project" || bad "--fail-on MEDIUM exits 0 on a clean project"
+
+echo
+echo "== 9. host mode runs without error"
+bash "$RADAR" --host-only --json --no-colour > "$WORK/out.json" 2>"$WORK/err.txt"
+if grep -q '"findings"' "$WORK/out.json"; then ok "--host-only produces a report"; else bad "--host-only produces a report" "$(head -5 "$WORK/err.txt")"; fi
+
+echo
+echo "== 10. SARIF output is well formed"
+bash "$RADAR" --sarif --no-colour --no-git "$CASES/infected-2026-08" > "$WORK/out.sarif" 2>/dev/null
+if grep -q '"version": "2.1.0"' "$WORK/out.sarif" && grep -q '"ruleId"' "$WORK/out.sarif"; then
+	ok "SARIF 2.1.0 emitted with results"
+else
+	bad "SARIF 2.1.0 emitted with results"
+fi
+
+echo
+echo "----------------------------------------"
+printf 'passed: %s   failed: %s\n' "$PASS" "$FAIL"
+[ "$FAIL" -eq 0 ] || exit 1
+exit 0

@@ -1,0 +1,21 @@
+# Known-malicious file hashes (SHA-256)
+# Fields: sha256|label
+# A hash match is CRITICAL: the exact malicious artefact is on disk.
+
+# --- 2026-08 "Here We Go Again" ---
+54dc7ea54a1317cca0e890a2770630cf7fa6c97813e0cb9d2caa93012b350668|setup.mjs dropper (initial keyv wave)
+fd3ca4007b225fdf8de7af4345a19179d5efa8c4bb9205f88cda806e5684b1eb|setup.mjs dropper (community-spread wave)
+9fc2570b7cef51c1b8df116d144d11ff4096357be7d2c4c6367cfc2509cf1bcc|Math_Symbol.js / math_init.js credential-harvesting payload (~728 KB)
+927387d0cfac1118df4b383decc2ea6ba49c9d2f98b47098bcbcba1efc026e1f|.vscode/tasks.json IDE persistence
+14eb4ce01dd4307759887ff819359b70d7d9ff709ecde039a5abc1aac325b128|.claude/settings.json IDE persistence
+3f3f42d072bd36860ab7bd7fb5e10ac0d22c741c13c89505ccd6ec0ea572eea7|.github/workflows/codeql_analysis.yml malicious workflow
+29ac906c8bd801dfe1cb39596197df49f80fff2270b3e7fbab52278c24e4f1a7|GitHub Actions memory scraper
+
+# --- 2025-09 / 2025-11 legacy waves (carried over from Cobenian/shai-hulud-detect) ---
+46faab8ab153fae6e80e7cca38eab363075bb524edd79e42269217a083628f09|Shai-Hulud v1 bundle.js
+de0e25a3e6c1e1e5998b306b7141b3dc4c0088da9d7bb47c1c00c91e6e4f85d6|Shai-Hulud v2 payload
+81d2a004a1bca6ef87a1caf7d0e0b355ad1764238e40ff6d1b1cb77ad4f595c3|Shai-Hulud v3 payload
+83a650ce44b2a9854802a7fb4c202877815274c129af49e6c2d1d5d5d55c501e|Shai-Hulud v4 payload
+4b2399646573bb737c4969563303d8ee2e9ddbd1b271f1ca9e35ea78062538db|Shai-Hulud v5 payload
+dc67467a39b70d1cd4c1f7f7a459b35058163592f4a9e8fb4dffcbba98ef210c|Shai-Hulud v6 payload
+b74caeaa75e077c99f7d44f46daaf9796a3be43ecf24f2a1fd381844669da777|Shai-Hulud v7 payload

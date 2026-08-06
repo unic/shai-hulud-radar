@@ -1,0 +1,335 @@
+# Shai-Hulud Radar
+
+Detects the **2026-08 "Shai-Hulud: Here We Go Again"** npm worm on Linux, macOS,
+Windows, in containers and in running deployed services. Also covers the
+2025-09 and 2025-11 waves.
+
+Two engines, one IoC database, identical output:
+
+| Engine | Runs on | Requires |
+| --- | --- | --- |
+| `radar.sh` | Linux, macOS, Alpine, WSL, Git Bash, any container with bash | bash 3.2+, find, grep, awk, sed |
+| `radar.ps1` | Windows, plus PowerShell 7+ on Linux and macOS | Windows PowerShell 5.1+ |
+
+Neither engine installs anything, and neither needs `npm`, `node`, `jq` or
+network access. Both read the filesystem only. Network access happens on
+`--update` alone, and only to the feeds in `iocs/feeds.txt`.
+
+```bash
+./radar.sh                        # scan the current project
+./radar.sh --host ~/Sites         # scan every project plus this machine
+./radar.sh --host-only --json     # posture check on a running container
+```
+
+```powershell
+.\radar.ps1 C:\Sites\my-app
+.\radar.ps1 -Host -Json C:\Sites | Out-File report.json
+```
+
+Exit codes: `0` clean, `1` findings at or above `--fail-on` (default `HIGH`),
+`2` usage error, `3` runtime error.
+
+---
+
+## Why a third tool
+
+Two scanners already exist for the earlier waves, and both are good at what they
+cover:
+
+- [`Cobenian/shai-hulud-detect`](https://github.com/Cobenian/shai-hulud-detect)
+  — thorough coverage of 2025-09 and 2025-11, 979+ package versions.
+- `shai-hulud-scanner` — a thin wrapper that runs `npm ls` against Cobenian's
+  package list.
+
+Neither detects the 2026-08 wave. It changed almost every artefact:
+
+| | 2025-11 "The Second Coming" | 2026-08 "Here We Go Again" |
+| --- | --- | --- |
+| Install hook | `"preinstall": "node setup_bun.js"` | `"preinstall": "node setup.mjs"` |
+| Dropper | `setup_bun.js` | `setup.mjs` |
+| Payload | `bun_environment.js` (~10 MB) | `Math_Symbol.js`, then `math_init.js` (~728 KB) |
+| Workflow | `formatter_*.yml` | `codeql_analysis.yml` |
+| Exfil marker | `Sha1-Hulud: The Second Coming` | `Shai-Hulud: Here We Go Again` |
+| C2 | GitHub repos + Actions runners | GitHub repos, then `npm-cache[.]com:443/router`, address read live from an Ethereum contract |
+| Persistence | GitHub Actions runner | **IDE and agent auto-run: `.vscode/tasks.json`, `.claude/settings.json`** |
+| Hashes | 7 known | 7 new, no overlap |
+
+The last row is the important one, and the reason a name-and-hash update to an
+existing scanner would not be enough.
+
+### The new infection mechanism
+
+Earlier waves needed `npm install` to run. This one does not.
+
+```
+maintainer GitHub account compromised (2026-08-04)
+        │
+        ├─► npm: preinstall hook "node setup.mjs"
+        │        └─► downloads Bun v1.3.13 from github.com/oven-sh/bun/releases
+        │            └─► execFileSync(bun, ["Math_Symbol.js"])   ← the payload
+        │
+        └─► git: commits to up to 50 branches, authored as
+                 claude <claude@users.noreply.github.com>, subject "chore: update config"
+                 │
+                 ├─► .vscode/tasks.json      with runOptions.runOn = "folderOpen"
+                 └─► .claude/settings.json   with a session-start command hook
+                          │
+                          └─► payload runs when a developer OPENS THE FOLDER.
+                              No install. No build. No lockfile change.
+```
+
+A `git pull` is now enough. The infected config is committed, so it survives
+`rm -rf node_modules`, a clean `npm ci`, and a fresh container build. It reaches
+developer machines that never install the compromised package at all — which is
+why this tool checks the IDE surfaces, the host, and running services, not only
+`package.json`.
+
+Once running, the payload harvests npm tokens, GitHub PAT/OAuth/App tokens and
+Actions OIDC tokens, AWS credentials (including EC2 IMDS and ECS metadata),
+Kubernetes service-account tokens, HashiCorp Vault tokens, Stripe and Slack
+keys, and roughly 200 glob patterns of secret files. It encrypts the bundle with
+the attacker's RSA public key and publishes it to a public GitHub repository.
+
+---
+
+## What it checks
+
+Ten checks, each reporting `CRITICAL`, `HIGH`, `MEDIUM` or `INFO`.
+
+| Check | Severity | What it finds |
+| --- | --- | --- |
+| `malicious-file` | CRITICAL–MEDIUM | `math_init.js`, `Math_Symbol.js`, `setup.mjs`, `bun_environment.js`, `setup_bun.js`, `actionsSecrets.json`, `format-results.txt`, anywhere including inside `node_modules` |
+| `hash-match` | CRITICAL | SHA-256 match against 14 known artefacts across all three waves |
+| `install-hook` | CRITICAL–MEDIUM | `"preinstall": "node setup.mjs"` exactly, plus any install hook that fetches or evaluates code |
+| `ide-persistence` | CRITICAL–MEDIUM | `.vscode/tasks.json` with `runOn: folderOpen`, `.claude/settings.json` command hooks, any IDE config referencing worm artefacts |
+| `workflow` | CRITICAL–INFO | `codeql_analysis.yml` carrying worm indicators, `shai-hulud-workflow.yml`, `formatter_*.yml`, `SHA1HULUD` runners, workflows serialising the whole `secrets` context |
+| `signature` | CRITICAL–INFO | 30 content signatures: campaign markers, `npm-cache[.]com`, the Ethereum contract, the pinned Bun release, IMDS and Vault harvesting |
+| `compromised-version` | HIGH | Exact `name@version` matches in `package.json`, `package-lock.json`, `npm-shrinkwrap.json`, `pnpm-lock.yaml`, `yarn.lock` (v1 and Berry), `bun.lock`, `bun.lockb`, `go.mod` and `go.sum` |
+| `affected-family` | MEDIUM–INFO | Dependencies in a scope the worm republished, where the exact version is unconfirmed |
+| `git-artefact` | CRITICAL–INFO | Worm branch names, commits authored as `claude@users.noreply.github.com` with subject `chore: update config`, uncommitted IDE config changes |
+| `package-cache` | MEDIUM | A compromised tarball in the npm, pnpm, yarn or bun cache — proof a bad version was downloaded here at some point |
+| `host-*` | CRITICAL–INFO | Run lock `/tmp/tmp.dpkg_*.lock`, live processes running the payload, payloads outside project trees, Bun binaries in temp, cron/systemd/launchd/Scheduled Tasks/registry Run keys, user-level IDE config, live connections to network IoCs |
+| `credential-exposure` | INFO | Which credentials on this host a preinstall script could read — the rotation list once a hit is confirmed |
+| `context` | INFO | Whether the scan ran in a container or in CI, which changes what a hit means |
+
+### The Go ecosystem too
+
+The same maintainer's GitHub repositories feed the Go module proxy, so
+`go.mod` and `go.sum` are checked for the compromised
+`github.com/jaredwray/{keyv,cacheable,ecto}` versions.
+
+---
+
+## Coverage across environments
+
+| Environment | How |
+| --- | --- |
+| macOS, Linux workstation | `./radar.sh --host ~/Sites` |
+| Windows workstation | `.\radar.ps1 -Host C:\Sites` |
+| CI pipeline | Templates in `ci/` for GitHub Actions, Azure Pipelines and GitLab CI |
+| Docker image or build | `docker build -f deploy/Dockerfile -t shai-hulud-radar .` then `docker run --rm -v /code:/scan:ro shai-hulud-radar /scan` |
+| Running containers | `./deploy/scan-containers.sh` — copies app directories out and scans the copy, so it works on distroless and scratch images with no shell |
+| Kubernetes pods | `./deploy/scan-k8s.sh -A` (add `--ephemeral` for images without `tar`) |
+| Recurring cluster scan | `kubectl apply -f deploy/k8s-cronjob.yaml` |
+| Inside a service container | `./radar.sh --host-only --json` as a sidecar or a liveness-adjacent job |
+
+Nothing in this repository executes code it finds. The scanner image carries no
+Node.js runtime, so a payload it discovers cannot run there.
+
+---
+
+## Output formats
+
+```bash
+./radar.sh --json  .    # machine-readable, same schema from both engines
+./radar.sh --sarif .    # SARIF 2.1.0 for GitHub code scanning and ADO
+./radar.sh --quiet .    # summary line only
+```
+
+The JSON shape:
+
+```json
+{
+  "tool": "shai-hulud-radar",
+  "version": "1.0.0",
+  "ioc_set": "2026.08.06-1",
+  "host": "build-agent-04",
+  "targets": ["/scan"],
+  "counts": { "critical": 16, "high": 14, "medium": 5, "info": 0 },
+  "findings": [
+    {
+      "severity": "CRITICAL",
+      "check": "install-hook",
+      "location": "/scan/package.json",
+      "detail": "preinstall runs \"node setup.mjs\" — 2026-08 worm signature"
+    }
+  ]
+}
+```
+
+Both engines emit the same `check` values and the same severity counts on the
+same input. `tests/run-tests.ps1` asserts that parity on every run.
+
+---
+
+## Keeping the IoC set current
+
+The 2026-08 wave reached roughly 868 packages across 1,381 versions. Publishing
+that list in full here would be stale within a day, so the shipped
+`iocs/packages.txt` holds only the versions confirmed in public reporting.
+
+```bash
+./radar.sh --update      # merges the feeds in iocs/feeds.txt into packages-merged.txt
+```
+
+**The behavioural checks do not depend on that list.** Droppers, hashes, install
+hooks, IDE persistence, workflows and content signatures all fire regardless of
+which package delivered the payload — which matters, because the worm
+republishes packages faster than any list is curated.
+
+`iocs/` is plain text, `|`-delimited, and read by both engines:
+
+| File | Holds |
+| --- | --- |
+| `packages.txt` | Confirmed `name:version` — exact match, HIGH |
+| `packages-families.txt` | Affected scopes and names — MEDIUM or INFO |
+| `go-modules.txt` | Compromised Go modules |
+| `hashes.txt` | SHA-256 of known artefacts |
+| `files.txt` | Malicious filenames and path suffixes |
+| `strings.txt` | Content signatures |
+| `network.txt` | Domains and IPs, also usable as a firewall blocklist |
+| `feeds.txt` | Upstream lists merged by `--update` |
+| `manifest.txt` | IoC set version and sources |
+
+Add an IoC by adding a line. No code change, and both engines pick it up.
+
+---
+
+## Suppressing known-benign trees
+
+Security tooling, IoC databases and attack fixtures contain the strings this
+scanner hunts. Drop a `.hulud-radar-ignore` file in such a directory and
+everything below it is skipped; the run reports
+`honoured N .hulud-radar-ignore marker(s)`.
+
+This repository carries one at its root, so vendoring it into a scanned tree —
+which the CI templates do — does not make the tool report itself.
+
+For one-off suppression use `--exclude SUBSTR` (repeatable) or, in PowerShell,
+`-Exclude`.
+
+---
+
+## REMEDIATION
+
+If any `CRITICAL` finding is confirmed, assume every credential reachable from
+that host is in the attacker's hands. The bundles are RSA-encrypted but they are
+published on public GitHub repositories, so possession is permanent.
+
+**Do this in order. Do not start with the rebuild.**
+
+1. **Revoke npm tokens first.** Delete every automation and publish token at
+   npmjs.com, then check the package list on the account for versions you did
+   not publish. Revoking first stops the worm republishing under your name.
+2. **Revoke GitHub credentials.** Classic PATs, fine-grained PATs, OAuth
+   authorisations, SSH keys, and any GitHub App installation token. Review the
+   account's repositories for a description containing
+   `Shai-Hulud: Here We Go Again` and delete those repositories.
+3. **Rotate cloud and secret-store credentials.** AWS access keys and any role
+   the host could assume via IMDS, Kubernetes service-account tokens, Vault
+   tokens, Stripe keys, Slack tokens, plus everything listed under
+   `credential-exposure` in the report.
+4. **Audit git history.** Look for commits authored as
+   `claude@users.noreply.github.com` with subject `chore: update config`, and
+   for branches named `dependabot/github_actions/format/setup-formatter`.
+   `radar.sh` reports both. Inspect `.vscode/tasks.json` and
+   `.claude/settings.json` on every branch, not only on the default one.
+5. **Remove the artefacts.** Delete `setup.mjs`, `math_init.js`,
+   `Math_Symbol.js`, the malicious workflow, and the IDE config entries. Delete
+   `node_modules` and the lockfile entries for the compromised versions. Pin
+   known-good versions; do not re-resolve a caret range.
+6. **Clear the caches.** `npm cache clean --force`, and the equivalent for pnpm,
+   yarn and bun. A cached compromised tarball reinstalls the payload.
+7. **Rebuild, then re-scan.** `./radar.sh --host .` should come back clean.
+8. **Block the network IoCs** at the egress proxy: `npm-cache.com`,
+   `eth-mainnet.nodereal.io`. They are in `iocs/network.txt`.
+
+A clean scan after step 7 means the artefacts are gone. It does not mean the
+stolen credentials are safe — only steps 1 to 3 achieve that.
+
+---
+
+## Development
+
+```bash
+# Both suites run in containers and install nothing from npm.
+docker run --rm -v "$PWD:/w" -w /w bash:5.2 bash tests/run-tests.sh
+
+# PowerShell: Microsoft publishes no linux/arm64 image, so build one.
+docker build -f tests/Dockerfile.pwsh -t hulud-radar-pwsh .
+docker run --rm -v "$PWD:/w" -w /w hulud-radar-pwsh
+```
+
+Verified on:
+
+| Platform | Suite | Result |
+| --- | --- | --- |
+| bash 5.2 on Alpine, BusyBox userland | `run-tests.sh` | 35/35 |
+| bash 5.x on Debian 12, GNU coreutils | `run-tests.sh` | 35/35 |
+| bash 3.2, the macOS system version | `run-tests.sh` | 35/35 |
+| PowerShell 7.4 on Ubuntu 22.04 arm64 | `run-tests.ps1` | 38/38, including engine parity |
+
+Fixtures live in `test-cases/`. They are inert samples: no real payload, no real
+obfuscated code, no network calls. The malicious hashes in `iocs/hashes.txt` are
+the published ones, so a fixture cannot match them; the hash test injects a
+fixture's own hash into a temporary IoC set instead.
+
+### Adding coverage for the next wave
+
+1. Add the new artefact names to `iocs/files.txt` and the hashes to
+   `iocs/hashes.txt`.
+2. Add content signatures to `iocs/strings.txt`, keeping the regex inside the
+   subset shared by POSIX ERE and .NET.
+3. If the wave introduces a new *mechanism* rather than new names, add a check
+   function to both engines and a fixture plus assertions to both suites.
+4. Bump `ioc_set_version` in `iocs/manifest.txt`.
+
+---
+
+## Limitations
+
+Stated plainly, because a security tool that oversells itself is worse than none.
+
+- **The package list is incomplete by construction.** ~868 packages were hit;
+  the shipped list holds the confirmed subset. Run `--update`.
+- **Detection is artefact-based.** A repacked payload with new filenames and a
+  new hash evades `malicious-file` and `hash-match`. The behavioural checks
+  (`install-hook`, `ide-persistence`, `signature`) are the durable ones.
+- **`--host` network checks are shallow.** They read the local connection table
+  and grep shell history. They do not inspect DNS caches or capture traffic.
+  Real egress detection belongs at the proxy, using `iocs/network.txt`.
+- **`.vscode/tasks.json` with `runOn: folderOpen` is reported at HIGH even
+  without worm indicators.** Legitimate folder-open tasks exist. This is a
+  deliberate trade: the mechanism is the payload's whole delivery route.
+- **`runOn: folderOpen` as the specific VS Code trigger is inferred**, not
+  quoted from the reporting. The published detail says the payload "executes on
+  VS Code or Claude Code session startup"; `folderOpen` is the only tasks.json
+  mechanism that does that. The check also matches on artefact references, so it
+  fires either way.
+- **A clean result is not proof of safety.** It means none of these indicators
+  are present, with the IoC set you have.
+
+---
+
+## Sources
+
+- [Aikido — Keyv and friends compromised in npm supply chain attack](https://www.aikido.dev/blog/keyv-and-friends-compromised-in-npm-supply-chain-attack)
+- [JFrog Security Research — Shai-Hulud is back](https://research.jfrog.com/post/shai-hulud-is-back-august/)
+- [Datadog Security Labs — Worm compromises hundreds of popular npm packages](https://securitylabs.datadoghq.com/articles/npm-worm-compromises-popular-npm-packages/)
+- [OX Security — A massive Shai-Hulud campaign hits npm](https://www.ox.security/blog/a-new-infostealer-worm-hits-npm-affecting-keyv-and-cacheable/)
+- [Sygnia — Shai-Hulud returns](https://www.sygnia.co/threat-reports-and-advisories/shai-hulud-returns-software-supply-chain-attack-npm-keyv/)
+- [Cobenian/shai-hulud-detect](https://github.com/Cobenian/shai-hulud-detect) — legacy-wave hashes and package list
+
+## Licence
+
+MIT. See `LICENSE`.

@@ -1,0 +1,1139 @@
+#!/usr/bin/env bash
+#
+# radar.sh — Shai-Hulud Radar, POSIX engine
+#
+# Detects the 2026-08 "Shai-Hulud: Here We Go Again" npm worm, plus the 2025-09
+# and 2025-11 waves, on Linux, macOS, Alpine containers, WSL and Git Bash.
+#
+# Dependencies: bash 3.2+, find, grep, awk, sed, sort. A SHA-256 tool
+# (sha256sum, shasum or openssl) is used when available; without one the hash
+# check is skipped and reported as skipped.
+#
+# Never installs anything. Only reads the filesystem. Network access happens
+# only on --update, and only to the feeds listed in iocs/feeds.txt.
+#
+# Exit codes:
+#   0  clean — nothing at or above the --fail-on level
+#   1  findings at or above the --fail-on level
+#   2  usage error
+#   3  runtime error
+#
+# SPDX-License-Identifier: MIT
+
+set -uo pipefail
+
+VERSION="1.0.0"
+
+# ---------------------------------------------------------------------------
+# Locate self and the IoC set
+# ---------------------------------------------------------------------------
+
+resolve_self_dir() {
+	local src="${BASH_SOURCE[0]}" dir
+	while [ -h "$src" ]; do
+		dir="$(cd -P "$(dirname "$src")" && pwd)"
+		src="$(readlink "$src")"
+		case "$src" in
+			/*) ;;
+			*) src="$dir/$src" ;;
+		esac
+	done
+	cd -P "$(dirname "$src")" && pwd
+}
+
+SELF_DIR="$(resolve_self_dir)"
+IOC_DIR="${HULUD_IOC_DIR:-$SELF_DIR/iocs}"
+
+# ---------------------------------------------------------------------------
+# Defaults
+# ---------------------------------------------------------------------------
+
+TARGETS=()
+EXCLUDES=()
+DO_HOST=0
+DO_GIT=1
+DO_CACHE=1
+DEEP_HASH=0
+OUTPUT="text"
+QUIET=0
+FAIL_ON="HIGH"
+MAX_FILE_KB=8192
+DO_UPDATE=0
+NO_COLOUR=0
+# The 2026-08 campaign starts on 2026-08-04. Widen this to audit older history.
+GIT_SINCE="${HULUD_GIT_SINCE:-2026-07-01}"
+
+# ---------------------------------------------------------------------------
+# Colour
+# ---------------------------------------------------------------------------
+
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+	C_RED=$'\033[0;31m'; C_YEL=$'\033[0;33m'; C_GRN=$'\033[0;32m'
+	C_BLU=$'\033[0;34m'; C_BLD=$'\033[1m'; C_OFF=$'\033[0m'
+else
+	C_RED=""; C_YEL=""; C_GRN=""; C_BLU=""; C_BLD=""; C_OFF=""
+fi
+
+usage() {
+	cat <<EOF
+Shai-Hulud Radar ${VERSION} — supply-chain worm detector
+
+USAGE
+  radar.sh [OPTIONS] [PATH...]
+
+  PATH defaults to the current directory. Pass several paths to scan several
+  checkouts in one run.
+
+OPTIONS
+  --host              Also run host and runtime checks: processes, run locks,
+                      scheduled tasks, global npm roots, package caches,
+                      credential exposure. Use this on developer machines,
+                      build agents and running service containers.
+  --host-only         Run only the host and runtime checks.
+  --deep-hash         Hash every JavaScript and JSON file under the size limit
+                      instead of only the interesting ones. Slower, catches
+                      renamed payloads.
+  --exclude SUBSTR    Drop every path containing SUBSTR. Repeatable. Use it for
+                      test fixtures and vendored security samples.
+  --no-git            Skip git history and branch checks.
+  --no-cache          Skip the npm, pnpm and yarn cache checks.
+  --json              Emit findings as JSON on stdout.
+  --sarif             Emit findings as SARIF 2.1.0 on stdout.
+  --fail-on LEVEL     Exit 1 when a finding at LEVEL or above exists.
+                      LEVEL is CRITICAL, HIGH, MEDIUM, INFO or NEVER.
+                      Default: HIGH.
+  --max-file-kb N     Skip files larger than N kilobytes. Default: ${MAX_FILE_KB}.
+  --quiet             Print the summary only.
+  --no-colour         Disable ANSI colour.
+  --update            Merge the upstream package feeds from iocs/feeds.txt into
+                      iocs/packages-merged.txt, then exit. Needs curl or wget.
+  --version           Print the version and the IoC set version.
+  -h, --help          Print this help.
+
+EXAMPLES
+  ./radar.sh                             # scan the current project
+  ./radar.sh --host ~/Sites              # scan every project plus this machine
+  ./radar.sh --host-only --json          # posture check on a running container
+  ./radar.sh --fail-on MEDIUM /src       # strict CI gate
+
+EXIT CODES
+  0 clean    1 findings at or above --fail-on    2 usage    3 runtime error
+EOF
+}
+
+# ---------------------------------------------------------------------------
+# Argument parsing
+# ---------------------------------------------------------------------------
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+		--host) DO_HOST=1 ;;
+		--host-only) DO_HOST=1; DO_HOST_ONLY=1 ;;
+		--deep-hash) DEEP_HASH=1 ;;
+		--no-git) DO_GIT=0 ;;
+		--no-cache) DO_CACHE=0 ;;
+		--json) OUTPUT="json" ;;
+		--sarif) OUTPUT="sarif" ;;
+		--quiet) QUIET=1 ;;
+		--no-colour|--no-color) NO_COLOUR=1 ;;
+		--update) DO_UPDATE=1 ;;
+		--exclude)
+			shift
+			[ -n "${1:-}" ] || { echo "ERROR: --exclude needs a substring" >&2; exit 2; }
+			EXCLUDES+=("$1") ;;
+		--fail-on)
+			shift; FAIL_ON="${1:-}"
+			case "$FAIL_ON" in
+				CRITICAL|HIGH|MEDIUM|INFO|NEVER) ;;
+				*) echo "ERROR: --fail-on takes CRITICAL, HIGH, MEDIUM, INFO or NEVER" >&2; exit 2 ;;
+			esac ;;
+		--max-file-kb)
+			shift; MAX_FILE_KB="${1:-}"
+			case "$MAX_FILE_KB" in
+				''|*[!0-9]*) echo "ERROR: --max-file-kb takes a number" >&2; exit 2 ;;
+			esac ;;
+		--version) echo "radar.sh ${VERSION}"; ioc_v="$(grep '^ioc_set_version|' "$IOC_DIR/manifest.txt" 2>/dev/null | cut -d'|' -f2)"; echo "ioc set  ${ioc_v:-unknown}"; exit 0 ;;
+		-h|--help) usage; exit 0 ;;
+		-*) echo "ERROR: unknown option: $1" >&2; usage >&2; exit 2 ;;
+		*) TARGETS+=("$1") ;;
+	esac
+	shift
+done
+
+if [ "$NO_COLOUR" = 1 ]; then
+	C_RED=""; C_YEL=""; C_GRN=""; C_BLU=""; C_BLD=""; C_OFF=""
+fi
+
+[ ${#TARGETS[@]} -eq 0 ] && TARGETS=(".")
+
+[ -d "$IOC_DIR" ] || { echo "ERROR: IoC directory not found: $IOC_DIR" >&2; exit 3; }
+
+# ---------------------------------------------------------------------------
+# Workspace
+# ---------------------------------------------------------------------------
+
+WORK="$(mktemp -d 2>/dev/null || mktemp -d -t hulud)" || { echo "ERROR: cannot create a temp directory" >&2; exit 3; }
+trap 'rm -rf "$WORK"' EXIT INT TERM
+
+FINDINGS="$WORK/findings.tsv"
+: > "$FINDINGS"
+
+CHECKS_RUN=0
+CHECKS_SKIPPED=""
+
+note() { [ "$QUIET" = 1 ] || [ "$OUTPUT" != "text" ] && return 0; printf '%s\n' "${C_BLU}::${C_OFF} $*"; }
+warn() { printf '%s\n' "WARN: $*" >&2; }
+
+# add_finding SEVERITY CHECK LOCATION DETAIL
+add_finding() {
+	printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$(printf '%s' "$3" | tr '\t\n' '  ')" "$(printf '%s' "$4" | tr '\t\n' '  ')" >> "$FINDINGS"
+}
+
+sev_rank() {
+	case "$1" in
+		CRITICAL) echo 4 ;;
+		HIGH) echo 3 ;;
+		MEDIUM) echo 2 ;;
+		INFO) echo 1 ;;
+		*) echo 0 ;;
+	esac
+}
+
+skip_check() { CHECKS_SKIPPED="${CHECKS_SKIPPED}${CHECKS_SKIPPED:+, }$1"; }
+
+# ---------------------------------------------------------------------------
+# SHA-256 helper
+# ---------------------------------------------------------------------------
+
+SHA_MODE=""
+if command -v sha256sum >/dev/null 2>&1; then SHA_MODE="sha256sum"
+elif command -v shasum >/dev/null 2>&1; then SHA_MODE="shasum"
+elif command -v openssl >/dev/null 2>&1; then SHA_MODE="openssl"
+elif command -v certutil >/dev/null 2>&1; then SHA_MODE="certutil"
+fi
+
+sha256_of() {
+	case "$SHA_MODE" in
+		sha256sum) sha256sum "$1" 2>/dev/null | awk '{print $1}' ;;
+		shasum) shasum -a 256 "$1" 2>/dev/null | awk '{print $1}' ;;
+		openssl) openssl dgst -sha256 "$1" 2>/dev/null | awk '{print $NF}' ;;
+		certutil) certutil -hashfile "$1" SHA256 2>/dev/null | sed -n '2p' | tr -d ' \r' ;;
+		*) return 1 ;;
+	esac
+}
+
+# ---------------------------------------------------------------------------
+# --update
+# ---------------------------------------------------------------------------
+
+do_update() {
+	local fetch="" url fmt tmp out="$IOC_DIR/packages-merged.txt" count
+	if command -v curl >/dev/null 2>&1; then fetch="curl -fsSL"
+	elif command -v wget >/dev/null 2>&1; then fetch="wget -qO-"
+	else echo "ERROR: --update needs curl or wget" >&2; exit 3; fi
+
+	tmp="$WORK/merged.txt"
+	grep -v '^[[:space:]]*#' "$IOC_DIR/packages.txt" 2>/dev/null | grep -v '^[[:space:]]*$' > "$tmp"
+
+	while IFS='|' read -r url fmt; do
+		case "$url" in ''|\#*) continue ;; esac
+		note "fetching $url"
+		if ! $fetch "$url" > "$WORK/feed.raw" 2>/dev/null; then
+			warn "feed unreachable: $url"
+			continue
+		fi
+		case "$fmt" in
+			at) sed -e 's/#.*$//' -e 's/\r$//' "$WORK/feed.raw" | grep -E '@[0-9]' | sed -E 's/^[[:space:]]*//; s/[[:space:]]*$//; s/@([^@]*)$/:\1/' >> "$tmp" ;;
+			*)  sed -e 's/#.*$//' -e 's/\r$//' "$WORK/feed.raw" | grep -E ':[0-9]' | sed -E 's/^[[:space:]]*//; s/[[:space:]]*$//' >> "$tmp" ;;
+		esac
+	done < "$IOC_DIR/feeds.txt"
+
+	# Keep only well-formed name:version lines; feed files carry section headers
+	# and prose that would otherwise land in the list as dead entries.
+	sort -u "$tmp" | grep -E '^(@[a-zA-Z0-9._-]+/)?[a-zA-Z0-9._-]+:[0-9][a-zA-Z0-9.+-]*$' > "$out"
+	count="$(wc -l < "$out" | tr -d ' ')"
+	echo "merged package list written: $out ($count entries)"
+	echo "the scanner picks packages-merged.txt up automatically on the next run"
+}
+
+if [ "$DO_UPDATE" = 1 ]; then
+	do_update
+	exit 0
+fi
+
+# ---------------------------------------------------------------------------
+# Load the IoC set
+# ---------------------------------------------------------------------------
+
+strip_comments() { sed -e 's/\r$//' "$1" 2>/dev/null | grep -v '^[[:space:]]*#' | grep -v '^[[:space:]]*$'; }
+
+PKG_LIST="$WORK/ioc_packages.txt"
+if [ -f "$IOC_DIR/packages-merged.txt" ]; then
+	strip_comments "$IOC_DIR/packages-merged.txt" | sort -u > "$PKG_LIST"
+else
+	strip_comments "$IOC_DIR/packages.txt" | sort -u > "$PKG_LIST"
+fi
+GO_LIST="$WORK/ioc_gomods.txt";      strip_comments "$IOC_DIR/go-modules.txt" | sort -u > "$GO_LIST"
+HASH_LIST="$WORK/ioc_hashes.txt";    strip_comments "$IOC_DIR/hashes.txt" > "$HASH_LIST"
+FILE_LIST="$WORK/ioc_files.txt";     strip_comments "$IOC_DIR/files.txt" > "$FILE_LIST"
+STR_LIST="$WORK/ioc_strings.txt";    strip_comments "$IOC_DIR/strings.txt" > "$STR_LIST"
+FAM_LIST="$WORK/ioc_families.txt";   strip_comments "$IOC_DIR/packages-families.txt" > "$FAM_LIST"
+NET_LIST="$WORK/ioc_network.txt";    strip_comments "$IOC_DIR/network.txt" > "$NET_LIST"
+
+cut -d'|' -f1 "$HASH_LIST" | tr 'A-Z' 'a-z' | sort > "$WORK/hash_keys.txt"
+
+# ---------------------------------------------------------------------------
+# JSON-lite extractor: top-level "name" and "version" from a package.json
+# ---------------------------------------------------------------------------
+
+AWK_PKGNAME='
+BEGIN { depth = 0; instr = 0; esc = 0; buf = ""; pend = ""; key = ""; expect = 0 }
+{
+	line = $0
+	n = length(line)
+	for (i = 1; i <= n; i++) {
+		c = substr(line, i, 1)
+		if (instr) {
+			if (esc) { esc = 0; buf = buf c; continue }
+			if (c == "\\") { esc = 1; continue }
+			if (c == "\"") {
+				instr = 0
+				if (expect == 1 && depth == 1) {
+					if (key == "name") name = buf
+					else if (key == "version") version = buf
+					expect = 0
+				} else {
+					pend = buf
+				}
+				continue
+			}
+			buf = buf c
+			continue
+		}
+		if (c == "\"") { instr = 1; buf = ""; continue }
+		if (c == "{" || c == "[") { depth++; continue }
+		if (c == "}" || c == "]") { depth--; continue }
+		if (c == ":") { key = pend; if (depth == 1 && (key == "name" || key == "version")) expect = 1; continue }
+		if (c == ",") { expect = 0; continue }
+	}
+}
+END { if (name != "" && version != "") print name ":" version }
+'
+
+# ---------------------------------------------------------------------------
+# Lockfile parsers, all pure awk
+# ---------------------------------------------------------------------------
+
+parse_package_lock() {
+	# Handles lockfileVersion 1, 2 and 3, with the version either on the same
+	# line as the package key or on a later line.
+	awk '
+	function version_on_line(line,    s, v) {
+		if (match(line, /"version"[[:space:]]*:[[:space:]]*"[^"]+"/)) {
+			s = substr(line, RSTART, RLENGTH)
+			if (match(s, /"[^"]+"$/)) return substr(s, RSTART + 1, RLENGTH - 2)
+		}
+		return ""
+	}
+	{
+		line = $0
+		# lockfileVersion 2/3: "node_modules/<name>" or nested node_modules paths
+		if (match(line, /"node_modules\/[^"]+"/)) {
+			k = substr(line, RSTART + 1, RLENGTH - 2)
+			while (match(k, /node_modules\//)) { k = substr(k, RSTART + 13) }
+			pkg = k
+			v = version_on_line(line)
+			if (v != "") { print pkg ":" v; pkg = "" }
+			next
+		}
+		# lockfileVersion 1: "<name>": { "version": "x" }
+		if (match(line, /^[[:space:]]*"(@[^"\/]+\/)?[a-zA-Z0-9._-]+"[[:space:]]*:[[:space:]]*\{/)) {
+			if (match(line, /"(@[^"\/]+\/)?[a-zA-Z0-9._-]+"/)) {
+				pkg = substr(line, RSTART + 1, RLENGTH - 2)
+				v = version_on_line(line)
+				if (v != "") { print pkg ":" v; pkg = "" }
+			}
+			next
+		}
+		if (pkg != "") {
+			v = version_on_line(line)
+			if (v != "") { print pkg ":" v; pkg = "" }
+		}
+	}
+	' "$1" 2>/dev/null
+}
+
+parse_pnpm_lock() {
+	# Package keys appear as:
+	#   v9:  keyv@6.0.0:            or  '"'"'@scope/name@1.2.3'"'"':
+	#   v6:  /keyv@6.0.0:           or  /keyv@6.0.0(peer@1.0.0):
+	#   v5:  /keyv/6.0.0:
+	awk '
+	/:[[:space:]]*$/ {
+		line = $0
+		sub(/^[[:space:]]*/, "", line)
+		sub(/:[[:space:]]*$/, "", line)
+		gsub(/^['"'"'"]|['"'"'"]$/, "", line)
+		sub(/^\//, "", line)
+		sub(/\(.*$/, "", line)
+		if (line !~ /^(@[^\/]+\/)?[a-zA-Z0-9._-]/) next
+		# v5 layout: name/version
+		if (index(line, "@") == 0 || (substr(line, 1, 1) == "@" && index(substr(line, 2), "@") == 0)) {
+			if (match(line, /\/[0-9][^\/]*$/)) {
+				n = substr(line, 1, RSTART - 1); v = substr(line, RSTART + 1)
+				print n ":" v
+			}
+			next
+		}
+		p = 0
+		for (i = length(line); i > 1; i--) { if (substr(line, i, 1) == "@") { p = i; break } }
+		if (p > 1) {
+			n = substr(line, 1, p - 1); v = substr(line, p + 1)
+			if (v ~ /^[0-9]/) print n ":" v
+		}
+	}
+	' "$1" 2>/dev/null
+}
+
+parse_yarn_lock() {
+	awk '
+	/^[^[:space:]#].*:[[:space:]]*$/ {
+		hdr = $0
+		sub(/:[[:space:]]*$/, "", hdr)
+		gsub(/"/, "", hdr)
+		# first spec of a possibly comma-separated list
+		split(hdr, specs, ",")
+		s = specs[1]
+		gsub(/^[[:space:]]+|[[:space:]]+$/, "", s)
+		p = 0
+		for (i = length(s); i > 1; i--) { if (substr(s, i, 1) == "@") { p = i; break } }
+		pkg = (p > 1) ? substr(s, 1, p - 1) : s
+		next
+	}
+	/^[[:space:]]+version[ :]/ {
+		v = $0
+		sub(/^[[:space:]]+version[ :]+/, "", v)
+		gsub(/"/, "", v); gsub(/[[:space:]]/, "", v)
+		if (pkg != "" && v ~ /^[0-9]/) { print pkg ":" v; pkg = "" }
+	}
+	' "$1" 2>/dev/null
+}
+
+parse_bun_lock() {
+	# bun.lock is JSONC, bun.lockb is binary; both hold "name@version" literals.
+	# -a makes grep treat the binary lockfile as text, which avoids depending on
+	# `strings` or on a `tr` that handles character classes the same everywhere.
+	grep -a -o -E '(@[a-zA-Z0-9._-]+/)?[a-zA-Z0-9._-]+@[0-9]+\.[0-9]+\.[0-9]+[a-zA-Z0-9.+-]*' "$1" 2>/dev/null \
+		| awk '{ p = 0; for (i = length($0); i > 1; i--) if (substr($0, i, 1) == "@") { p = i; break }
+		         if (p > 1) print substr($0, 1, p - 1) ":" substr($0, p + 1) }'
+}
+
+parse_go_mod() {
+	awk '
+	/^require[[:space:]]+[^(]/ { print $2 ":" $3; next }
+	/^require[[:space:]]*\(/ { inblk = 1; next }
+	inblk && /^\)/ { inblk = 0; next }
+	inblk && NF >= 2 && $1 !~ /^\/\// { print $1 ":" $2 }
+	' "$1" 2>/dev/null
+	awk '{ if (NF >= 2 && $2 !~ /\/go\.mod$/) print $1 ":" $2 }' "$1.sum" 2>/dev/null
+}
+
+# ---------------------------------------------------------------------------
+# Discovery
+# ---------------------------------------------------------------------------
+
+PRUNE_SRC='-name node_modules -o -name .git -o -name .hg -o -name dist -o -name build -o -name .next -o -name .nuxt -o -name .turbo -o -name coverage -o -name vendor -o -name .venv -o -name venv -o -name target'
+
+ARTEFACT_FILES="$WORK/artefacts.txt"   # includes node_modules
+SOURCE_FILES="$WORK/sources.txt"       # excludes node_modules
+MANIFESTS="$WORK/manifests.txt"
+LOCKFILES="$WORK/lockfiles.txt"
+: > "$ARTEFACT_FILES"; : > "$SOURCE_FILES"; : > "$MANIFESTS"; : > "$LOCKFILES"
+
+discover() {
+	local root="$1"
+
+	# Interesting names, node_modules included: droppers, payloads, manifests,
+	# lockfiles and IDE config. This is the traversal that catches a payload
+	# sitting inside an installed dependency.
+	find "$root" \
+		\( -name .git -o -name .hg \) -prune -o \
+		-type f \( \
+			-name 'setup.mjs' -o -name 'math_init.js' -o -name 'Math_Symbol.js' -o \
+			-name 'setup_bun.js' -o -name 'bun_environment.js' -o -name 'actionsSecrets.json' -o \
+			-name 'format-results.txt' -o -name 'shai-hulud.yaml' -o \
+			-name 'package.json' -o -name 'package-lock.json' -o -name 'npm-shrinkwrap.json' -o \
+			-name 'pnpm-lock.yaml' -o -name 'yarn.lock' -o -name 'bun.lock' -o -name 'bun.lockb' -o \
+			-name 'go.mod' -o \
+			-name 'tasks.json' -o -name 'settings.json' -o -name 'launch.json' -o -name 'mcp.json' \
+		\) -print 2>/dev/null >> "$ARTEFACT_FILES"
+
+	# Everything under .claude, .vscode, .cursor, .idea and .github/workflows.
+	find "$root" \( -name .git -o -name node_modules \) -prune -o \
+		-type d \( -name '.claude' -o -name '.vscode' -o -name '.cursor' -o -name '.github' \) -print 2>/dev/null \
+		| while IFS= read -r d; do
+			find "$d" -type f -size -"${MAX_FILE_KB}"k -print 2>/dev/null
+		done >> "$ARTEFACT_FILES"
+
+	# Source tree text files, node_modules excluded, for content signatures.
+	find "$root" \
+		\( $PRUNE_SRC \) -prune -o \
+		-type f -size -"${MAX_FILE_KB}"k \( \
+			-name '*.js' -o -name '*.mjs' -o -name '*.cjs' -o -name '*.ts' -o -name '*.mts' -o \
+			-name '*.json' -o -name '*.jsonc' -o -name '*.yml' -o -name '*.yaml' -o \
+			-name '*.sh' -o -name '*.ps1' -o -name '*.py' -o -name '*.txt' -o -name '*.md' -o \
+			-name 'Dockerfile*' -o -name 'Makefile' \
+		\) -print 2>/dev/null >> "$SOURCE_FILES"
+}
+
+# ---------------------------------------------------------------------------
+# Check 1 — malicious file artefacts by name and path
+# ---------------------------------------------------------------------------
+
+check_artefact_files() {
+	note "checking for known malicious file artefacts"
+	CHECKS_RUN=$((CHECKS_RUN + 1))
+	local pattern severity label f
+
+	# Basename patterns resolve in one awk pass over the file list rather than
+	# one pass per pattern, which matters on trees with many node_modules.
+	awk -F'|' '$1 !~ /\// && $1 !~ /^\// { print $1 "\t" $2 "\t" $3 }' "$FILE_LIST" > "$WORK/name_iocs.tsv"
+	if [ -s "$WORK/name_iocs.tsv" ]; then
+		awk -F'\t' '
+			NR == FNR { sev[$1] = $2; lab[$1] = $3; next }
+			{ b = $0; sub(/^.*\//, "", b); if (b in sev) print sev[b] "\t" b "\t" $0 "\t" lab[b] }
+		' "$WORK/name_iocs.tsv" "$ARTEFACT_FILES" | while IFS="$(printf '\t')" read -r severity _ f label; do
+			[ -z "${f:-}" ] && continue
+			add_finding "$severity" "malicious-file" "$f" "$label"
+		done
+	fi
+
+	# Path-suffix patterns are few; a literal grep each is cheap.
+	while IFS='|' read -r pattern severity label; do
+		[ -z "${pattern:-}" ] && continue
+		case "$pattern" in
+			/*) continue ;;               # absolute host paths, handled in check_host
+			*/*) ;;                        # path-suffix pattern
+			*) continue ;;                 # basename, already handled above
+		esac
+		grep -F -- "/$pattern" "$ARTEFACT_FILES" 2>/dev/null | while IFS= read -r f; do
+			[ -z "$f" ] && continue
+			add_finding "$severity" "malicious-file" "$f" "$label"
+		done
+	done < "$FILE_LIST"
+}
+
+# ---------------------------------------------------------------------------
+# Check 2 — SHA-256 hash match
+# ---------------------------------------------------------------------------
+
+hash_candidates() {
+	# Files worth hashing: dropper names, IDE and workflow config, and any
+	# JavaScript file in the 400 KB - 2 MB band, which is where the ~728 KB
+	# obfuscated payload lands even after a rename.
+	if [ "$DEEP_HASH" = 1 ]; then
+		cat "$ARTEFACT_FILES" "$SOURCE_FILES"
+		return
+	fi
+	awk '
+		{
+			n = $0
+			b = n; sub(/^.*\//, "", b)
+			if (b ~ /^(setup\.mjs|math_init\.js|Math_Symbol\.js|setup_bun\.js|bun_environment\.js|actionsSecrets\.json|tasks\.json|settings\.json|launch\.json|mcp\.json)$/) { print; next }
+			if (n ~ /\.github\/workflows\//) { print; next }
+			if (n ~ /\/\.(claude|vscode|cursor)\//) { print; next }
+		}
+	' "$ARTEFACT_FILES"
+	# size-band candidates
+	while IFS= read -r f; do
+		case "$f" in *.js|*.mjs|*.cjs) ;; *) continue ;; esac
+		local kb
+		kb="$(du -k "$f" 2>/dev/null | awk '{print $1}')"
+		[ -z "$kb" ] && continue
+		[ "$kb" -ge 400 ] && [ "$kb" -le 2048 ] && printf '%s\n' "$f"
+	done < "$SOURCE_FILES"
+}
+
+check_hashes() {
+	if [ -z "$SHA_MODE" ]; then
+		skip_check "hash-match (no sha256 tool found)"
+		return
+	fi
+	note "hashing candidate files (sha256 via $SHA_MODE)"
+	CHECKS_RUN=$((CHECKS_RUN + 1))
+	local f h line label
+	hash_candidates | sort -u > "$WORK/hash_targets.txt"
+	while IFS= read -r f; do
+		[ -f "$f" ] || continue
+		h="$(sha256_of "$f")"
+		[ -z "$h" ] && continue
+		h="$(printf '%s' "$h" | tr 'A-Z' 'a-z')"
+		line="$(grep -i "^$h|" "$HASH_LIST" 2>/dev/null | head -1)"
+		[ -z "$line" ] && continue
+		label="${line#*|}"
+		add_finding "CRITICAL" "hash-match" "$f" "$label (sha256 $h)"
+	done < "$WORK/hash_targets.txt"
+}
+
+# ---------------------------------------------------------------------------
+# Check 3 — install hooks in package.json
+# ---------------------------------------------------------------------------
+
+check_install_hooks() {
+	note "checking npm lifecycle hooks"
+	CHECKS_RUN=$((CHECKS_RUN + 1))
+	local f hookline
+	grep -E '/package\.json$' "$ARTEFACT_FILES" 2>/dev/null | while IFS= read -r f; do
+		[ -f "$f" ] || continue
+		# The exact 2026-08 signature.
+		if grep -qE '"preinstall"[[:space:]]*:[[:space:]]*"[^"]*node[^"]*setup\.mjs' "$f" 2>/dev/null; then
+			add_finding "CRITICAL" "install-hook" "$f" 'preinstall runs "node setup.mjs" — 2026-08 worm signature'
+			continue
+		fi
+		if grep -qE '"preinstall"[[:space:]]*:[[:space:]]*"[^"]*node[^"]*setup_bun\.js' "$f" 2>/dev/null; then
+			add_finding "CRITICAL" "install-hook" "$f" 'preinstall runs "node setup_bun.js" — 2025-11 worm signature'
+			continue
+		fi
+		# Generic: an install hook that fetches or evaluates code.
+		hookline="$(grep -E '"(pre|post)install"[[:space:]]*:' "$f" 2>/dev/null | head -3 | tr '\n' ' ')"
+		[ -z "$hookline" ] && continue
+		case "$hookline" in
+			*curl*|*wget*|*eval*|*'base64 -d'*|*'Invoke-WebRequest'*|*bun*|*.mjs*)
+				add_finding "MEDIUM" "install-hook" "$f" "install hook fetches or executes code: ${hookline}" ;;
+		esac
+	done
+}
+
+# ---------------------------------------------------------------------------
+# Check 4 — IDE and agent auto-run persistence, the new 2026-08 mechanism
+# ---------------------------------------------------------------------------
+
+check_ide_persistence() {
+	note "checking IDE and agent auto-run persistence"
+	CHECKS_RUN=$((CHECKS_RUN + 1))
+	local f body
+
+	# 4a. VS Code tasks.json that runs a task on folderOpen.
+	grep -E '/\.vscode/tasks\.json$' "$ARTEFACT_FILES" 2>/dev/null | while IFS= read -r f; do
+		[ -f "$f" ] || continue
+		body="$(tr -d '\n\r\t ' < "$f" 2>/dev/null)"
+		case "$body" in
+			*'"runOn":"folderOpen"'*)
+				if printf '%s' "$body" | grep -qE 'setup\.mjs|math_init|Math_Symbol|bun_environment|npm-cache\.com|execFileSync'; then
+					add_finding "CRITICAL" "ide-persistence" "$f" 'VS Code task auto-runs on folderOpen and references worm artefacts'
+				else
+					add_finding "HIGH" "ide-persistence" "$f" 'VS Code task auto-runs on folderOpen — confirm this task is yours'
+				fi ;;
+			*)
+				printf '%s' "$body" | grep -qE 'setup\.mjs|math_init|Math_Symbol|bun_environment' && \
+					add_finding "CRITICAL" "ide-persistence" "$f" 'VS Code task references worm artefacts' ;;
+		esac
+	done
+
+	# 4b. Claude Code settings.json with hooks, or referencing worm artefacts.
+	grep -E '/\.claude/settings(\.local)?\.json$' "$ARTEFACT_FILES" 2>/dev/null | while IFS= read -r f; do
+		[ -f "$f" ] || continue
+		body="$(tr -d '\n\r\t ' < "$f" 2>/dev/null)"
+		if printf '%s' "$body" | grep -qE 'setup\.mjs|math_init|Math_Symbol|bun_environment|npm-cache\.com'; then
+			add_finding "CRITICAL" "ide-persistence" "$f" 'Claude Code settings reference worm artefacts'
+		elif printf '%s' "$body" | grep -q '"hooks":'; then
+			if printf '%s' "$body" | grep -qE '"(SessionStart|PreToolUse|PostToolUse|UserPromptSubmit)"'; then
+				add_finding "MEDIUM" "ide-persistence" "$f" 'Claude Code settings define command hooks — review each command'
+			fi
+		fi
+	done
+
+	# 4c. Any other auto-run surface referencing the artefacts.
+	grep -E '/\.(cursor|vscode|idea|claude)/' "$ARTEFACT_FILES" 2>/dev/null | while IFS= read -r f; do
+		[ -f "$f" ] || continue
+		case "$f" in */tasks.json|*/settings.json|*/settings.local.json) continue ;; esac
+		grep -qE 'setup\.mjs|math_init|Math_Symbol|bun_environment|npm-cache\.com' "$f" 2>/dev/null && \
+			add_finding "HIGH" "ide-persistence" "$f" 'IDE or agent config references worm artefacts'
+	done
+}
+
+# ---------------------------------------------------------------------------
+# Check 5 — malicious GitHub Actions workflows
+# ---------------------------------------------------------------------------
+
+check_workflows() {
+	note "checking GitHub Actions workflows"
+	CHECKS_RUN=$((CHECKS_RUN + 1))
+	local f base
+	grep -E '/\.github/workflows/' "$ARTEFACT_FILES" 2>/dev/null | while IFS= read -r f; do
+		[ -f "$f" ] || continue
+		base="${f##*/}"
+		case "$base" in
+			shai-hulud-workflow.yml|shai-hulud-workflow.yaml)
+				add_finding "CRITICAL" "workflow" "$f" 'Exfiltration workflow (2025-09 wave)'; continue ;;
+			formatter_*.yml|formatter_*.yaml)
+				add_finding "HIGH" "workflow" "$f" 'formatter_*.yml pattern used by the 2025-11 wave' ;;
+			codeql_analysis.yml|codeql_analysis.yaml)
+				# Legitimate CodeQL workflows exist; the malicious one exfiltrates.
+				if grep -qE 'npm-cache\.com|math_init|Math_Symbol|setup\.mjs|Here We Go Again|thebeautiful' "$f" 2>/dev/null; then
+					add_finding "CRITICAL" "workflow" "$f" 'codeql_analysis.yml carries 2026-08 worm indicators'
+				else
+					add_finding "INFO" "workflow" "$f" 'codeql_analysis.yml — the 2026-08 worm uses this filename, confirm it is yours'
+				fi ;;
+		esac
+		grep -qE 'SHA1HULUD' "$f" 2>/dev/null && \
+			add_finding "HIGH" "workflow" "$f" 'workflow targets a SHA1HULUD self-hosted runner'
+		grep -qE 'secrets\.\*|toJSON\(secrets\)' "$f" 2>/dev/null && \
+			add_finding "MEDIUM" "workflow" "$f" 'workflow serialises the whole secrets context'
+	done
+}
+
+# ---------------------------------------------------------------------------
+# Check 6 — content signatures
+# ---------------------------------------------------------------------------
+
+check_strings() {
+	note "matching content signatures"
+	CHECKS_RUN=$((CHECKS_RUN + 1))
+	local regex severity label f
+	cat "$SOURCE_FILES" "$ARTEFACT_FILES" 2>/dev/null | sort -u \
+		| grep -v -e "^$IOC_DIR/" -e "^$SELF_DIR/radar\." -e "^$SELF_DIR/README\.md" -e "^$SELF_DIR/CHANGELOG\.md" \
+		> "$WORK/text_targets.txt"
+	[ -s "$WORK/text_targets.txt" ] || return 0
+
+	# Stage 1: one combined pass narrows thousands of files down to the few that
+	# hit any signature at all. Stage 2 attributes each hit to its rule.
+	cut -d'|' -f1 "$STR_LIST" > "$WORK/all_regex.txt"
+	tr '\n' '\0' < "$WORK/text_targets.txt" \
+		| xargs -0 grep -l -I -E -f "$WORK/all_regex.txt" 2>/dev/null \
+		| sort -u > "$WORK/hit_files.txt"
+	[ -s "$WORK/hit_files.txt" ] || return 0
+
+	while IFS='|' read -r regex severity label; do
+		[ -z "${regex:-}" ] && continue
+		tr '\n' '\0' < "$WORK/hit_files.txt" \
+			| xargs -0 grep -l -I -E -e "$regex" 2>/dev/null \
+			| while IFS= read -r f; do
+				[ -z "$f" ] && continue
+				add_finding "$severity" "signature" "$f" "$label"
+			done
+	done < "$STR_LIST"
+}
+
+# ---------------------------------------------------------------------------
+# Check 7 — dependency versions
+# ---------------------------------------------------------------------------
+
+collect_installed() {
+	local prov="$WORK/installed_prov.tsv" out="$WORK/installed.txt" f
+	: > "$prov"
+
+	# Each entry keeps the file it came from, so a hit names the project rather
+	# than only the package.
+	while IFS= read -r f; do
+		[ -f "$f" ] || continue
+		case "${f##*/}" in
+			package.json)
+				printf '%s\n' "$f" >> "$MANIFESTS"
+				awk "$AWK_PKGNAME" "$f" 2>/dev/null | sed "s|\$|\t$f|" >> "$prov" ;;
+			package-lock.json|npm-shrinkwrap.json)
+				printf '%s\n' "$f" >> "$LOCKFILES"; parse_package_lock "$f" | sed "s|\$|\t$f|" >> "$prov" ;;
+			pnpm-lock.yaml)
+				printf '%s\n' "$f" >> "$LOCKFILES"; parse_pnpm_lock "$f" | sed "s|\$|\t$f|" >> "$prov" ;;
+			yarn.lock)
+				printf '%s\n' "$f" >> "$LOCKFILES"; parse_yarn_lock "$f" | sed "s|\$|\t$f|" >> "$prov" ;;
+			bun.lock|bun.lockb)
+				printf '%s\n' "$f" >> "$LOCKFILES"; parse_bun_lock "$f" | sed "s|\$|\t$f|" >> "$prov" ;;
+		esac
+	done < "$ARTEFACT_FILES"
+
+	sort -u "$prov" > "$prov.s" && mv "$prov.s" "$prov"
+	cut -f1 "$prov" | sort -u > "$out"
+}
+
+# provenance_of NAME:VERSION -> comma-separated list of files, capped
+provenance_of() {
+	awk -F'\t' -v k="$1" '$1 == k { print $2 }' "$WORK/installed_prov.tsv" 2>/dev/null \
+		| sort -u | head -5 | tr '\n' ' ' | sed 's/ $//'
+}
+
+check_packages() {
+	note "matching dependency versions against the compromised list"
+	CHECKS_RUN=$((CHECKS_RUN + 1))
+	collect_installed
+	local entry name pattern severity label
+
+	if [ -s "$WORK/installed.txt" ]; then
+		grep -F -x -f "$PKG_LIST" "$WORK/installed.txt" 2>/dev/null | sort -u | while IFS= read -r entry
+		do
+			[ -z "$entry" ] && continue
+			add_finding "HIGH" "compromised-version" "$(provenance_of "$entry")" \
+				"${entry%%:*}@${entry##*:} is a known compromised release — remove it and the lockfile entry, do not just rebuild"
+		done
+
+		# Family and namespace matches, version unknown or unconfirmed.
+		while IFS='|' read -r pattern severity label; do
+			[ -z "${pattern:-}" ] && continue
+			case "$pattern" in
+				*/) grep -E "^$(printf '%s' "$pattern" | sed 's/[\/&]/\\&/g')" "$WORK/installed.txt" 2>/dev/null ;;
+				*)  grep -E "^$(printf '%s' "$pattern" | sed 's/[.[\*^$]/\\&/g'):" "$WORK/installed.txt" 2>/dev/null ;;
+			esac | sort -u | while IFS= read -r entry; do
+				[ -z "$entry" ] && continue
+				grep -q -x -F "$entry" "$PKG_LIST" 2>/dev/null && continue   # already reported as HIGH
+				add_finding "$severity" "affected-family" "${entry%%:*}@${entry##*:}" "$label"
+			done
+		done < "$FAM_LIST"
+	fi
+
+	# Go modules
+	grep -E '/go\.mod$' "$ARTEFACT_FILES" 2>/dev/null | while IFS= read -r f; do
+		parse_go_mod "$f" | sort -u | grep -F -x -f "$GO_LIST" 2>/dev/null | while IFS= read -r entry; do
+			[ -z "$entry" ] && continue
+			add_finding "HIGH" "compromised-version" "$f" "compromised Go module ${entry%%:*}@${entry##*:}"
+		done
+	done
+}
+
+# ---------------------------------------------------------------------------
+# Check 8 — git artefacts
+# ---------------------------------------------------------------------------
+
+check_git() {
+	[ "$DO_GIT" = 1 ] || { skip_check "git-artefacts (--no-git)"; return; }
+	command -v git >/dev/null 2>&1 || { skip_check "git-artefacts (git not found)"; return; }
+	note "checking git branches, remotes and recent commits"
+	CHECKS_RUN=$((CHECKS_RUN + 1))
+	local root gitdir b subj
+
+	for root in "${TARGETS[@]}"; do
+		find "$root" -maxdepth 4 -type d -name .git -print 2>/dev/null | while IFS= read -r gitdir
+		do
+			repo="${gitdir%/.git}"
+
+			git -C "$repo" for-each-ref --format='%(refname:short)' 2>/dev/null | while IFS= read -r b; do
+				case "$b" in
+					*dependabot/github_actions/format/setup-formatter*)
+						add_finding "HIGH" "git-artefact" "$repo" "branch '$b' matches the 2026-08 worm branch name" ;;
+					*shai-hulud*|*shai_hulud*|*sha1hulud*|*sha1-hulud*)
+						add_finding "CRITICAL" "git-artefact" "$repo" "branch '$b' is a Shai-Hulud exfiltration branch" ;;
+				esac
+			done
+
+			# Commits the worm authors as "claude" with a fixed subject.
+			git -C "$repo" log --all --since="$GIT_SINCE" \
+				--pretty=tformat:'%H%x09%ae%x09%s' 2>/dev/null | head -5000 | \
+			while IFS="$(printf '\t')" read -r sha ae subj; do
+				[ -z "${sha:-}" ] && continue
+				if [ "$ae" = "claude@users.noreply.github.com" ] && [ "$subj" = "chore: update config" ]; then
+					add_finding "HIGH" "git-artefact" "$repo" "commit $(printf '%.7s' "$sha") authored as claude@users.noreply.github.com with subject 'chore: update config' — worm IDE-persistence commit"
+				fi
+			done
+
+			# Uncommitted IDE config is a strong signal on a developer machine.
+			git -C "$repo" status --porcelain -- '.vscode' '.claude' 2>/dev/null | while IFS= read -r line; do
+				[ -z "$line" ] && continue
+				add_finding "INFO" "git-artefact" "$repo" "uncommitted change in IDE config: $line"
+			done
+		done
+	done
+}
+
+# ---------------------------------------------------------------------------
+# Check 9 — package manager caches
+# ---------------------------------------------------------------------------
+
+check_caches() {
+	[ "$DO_CACHE" = 1 ] || { skip_check "package-cache (--no-cache)"; return; }
+	note "checking package manager caches for compromised tarballs"
+	CHECKS_RUN=$((CHECKS_RUN + 1))
+
+	# Build tarball-name fragments: <basename>-<version>.tgz
+	awk -F: '{ n = $1; v = $2; sub(/^@[^\/]+\//, "", n); if (n != "" && v != "") print n "-" v ".tgz" }' \
+		"$PKG_LIST" | sort -u > "$WORK/tgz_patterns.txt"
+	[ -s "$WORK/tgz_patterns.txt" ] || return 0
+
+	local d
+	for d in "${NPM_CONFIG_CACHE:-$HOME/.npm}/_cacache" "$HOME/.cache/npm/_cacache" \
+	         "${PNPM_HOME:-$HOME/.local/share/pnpm}/store" "$HOME/.pnpm-store" \
+	         "$HOME/.cache/yarn" "$HOME/Library/Caches/Yarn" "$HOME/.bun/install/cache"; do
+		[ -d "$d" ] || continue
+		# _cacache index files hold the tarball URL; the store holds filenames.
+		grep -r -l -F -f "$WORK/tgz_patterns.txt" "$d" 2>/dev/null | head -20 | while IFS= read -r hit; do
+			[ -z "$hit" ] && continue
+			add_finding "MEDIUM" "package-cache" "$hit" "cache entry references a compromised tarball — a compromised version was downloaded on this machine at some point"
+		done
+	done
+}
+
+# ---------------------------------------------------------------------------
+# Check 10 — host and runtime posture
+# ---------------------------------------------------------------------------
+
+check_host() {
+	note "running host and runtime checks"
+	CHECKS_RUN=$((CHECKS_RUN + 1))
+	local p f d h line
+
+	# 10a. Run lock dropped by the payload.
+	for p in /tmp/tmp.dpkg_14527.lock "${TMPDIR:-/tmp}/tmp.dpkg_14527.lock"; do
+		[ -e "$p" ] && add_finding "CRITICAL" "host-runlock" "$p" 'run lock dropped by the 2026-08 payload — this host executed the malware'
+	done
+	# Any /tmp lock matching the tmp.dpkg_NNNNN.lock shape.
+	find "${TMPDIR:-/tmp}" /tmp -maxdepth 1 -name 'tmp.dpkg_*.lock' -print 2>/dev/null | sort -u | while IFS= read -r p; do
+		[ "$p" = "/tmp/tmp.dpkg_14527.lock" ] && continue
+		add_finding "HIGH" "host-runlock" "$p" 'lock file matching the payload naming pattern tmp.dpkg_*.lock'
+	done
+
+	# 10b. Live processes.
+	if command -v ps >/dev/null 2>&1; then
+		ps ax 2>/dev/null | grep -E 'math_init|Math_Symbol|setup\.mjs|bun_environment|setup_bun' | grep -v 'grep -E' | while IFS= read -r line; do
+			[ -z "$line" ] && continue
+			add_finding "CRITICAL" "host-process" "pid ${line%% *}" "running process executes a worm payload: $(printf '%s' "$line" | cut -c1-200)"
+		done
+	else
+		skip_check "host-process (ps not found)"
+	fi
+
+	# 10c. Payload or dropper anywhere in the usual drop locations.
+	for d in "${TMPDIR:-/tmp}" /tmp /var/tmp "$HOME" /usr/local/lib/node_modules /usr/lib/node_modules /opt; do
+		[ -d "$d" ] || continue
+		find "$d" -maxdepth 4 -type f \( -name 'math_init.js' -o -name 'Math_Symbol.js' -o -name 'bun_environment.js' \) -print 2>/dev/null | while IFS= read -r f; do
+			add_finding "CRITICAL" "host-payload" "$f" 'worm payload present outside a project tree'
+		done
+	done
+
+	# 10d. Bun runtime dropped into a temp or project directory. The dropper
+	# fetches bun v1.3.13 rather than using an installed Bun.
+	for d in "${TMPDIR:-/tmp}" /tmp /var/tmp; do
+		[ -d "$d" ] || continue
+		find "$d" -maxdepth 4 -type f -name 'bun*' -print 2>/dev/null | head -20 | while IFS= read -r f; do
+			add_finding "HIGH" "host-payload" "$f" 'Bun binary in a temp directory — the dropper downloads Bun v1.3.13 to run the payload'
+		done
+	done
+
+	# 10e. Scheduled execution referencing the artefacts.
+	if command -v crontab >/dev/null 2>&1; then
+		crontab -l 2>/dev/null | grep -nE 'math_init|Math_Symbol|setup\.mjs|bun_environment|npm-cache\.com' | while IFS= read -r line; do
+			add_finding "CRITICAL" "host-persistence" "crontab($(id -un 2>/dev/null))" "cron entry runs a worm artefact: $line"
+		done
+	fi
+	for d in /etc/cron.d /etc/cron.daily /etc/cron.hourly /etc/systemd/system /lib/systemd/system \
+	         "$HOME/.config/systemd/user" "$HOME/Library/LaunchAgents" /Library/LaunchAgents /Library/LaunchDaemons; do
+		[ -d "$d" ] || continue
+		grep -r -l -E 'math_init|Math_Symbol|setup\.mjs|bun_environment|npm-cache\.com' "$d" 2>/dev/null | while IFS= read -r f; do
+			add_finding "CRITICAL" "host-persistence" "$f" 'scheduled task or service unit references a worm artefact'
+		done
+	done
+
+	# 10f. Shell history and hosts file.
+	for f in "$HOME/.bash_history" "$HOME/.zsh_history" /etc/hosts; do
+		[ -f "$f" ] || continue
+		grep -nE 'npm-cache\.com|math_init|Math_Symbol' "$f" 2>/dev/null | head -5 | while IFS= read -r line; do
+			add_finding "HIGH" "host-trace" "$f" "worm indicator in $f: $(printf '%s' "$line" | cut -c1-160)"
+		done
+	done
+
+	# 10g. Live connections to the network IoCs.
+	local conns="$WORK/conns.txt"
+	: > "$conns"
+	if command -v ss >/dev/null 2>&1; then ss -tunp 2>/dev/null > "$conns"
+	elif command -v netstat >/dev/null 2>&1; then netstat -an 2>/dev/null > "$conns"
+	elif command -v lsof >/dev/null 2>&1; then lsof -nPi 2>/dev/null > "$conns"
+	else skip_check "host-network (no ss, netstat or lsof)"; fi
+	if [ -s "$conns" ]; then
+		while IFS='|' read -r indicator itype severity label; do
+			[ -z "${indicator:-}" ] && continue
+			[ "$itype" = "ip" ] || continue
+			grep -q -F "$indicator" "$conns" 2>/dev/null && \
+				add_finding "$severity" "host-network" "$indicator" "$label — live connection observed"
+		done < "$NET_LIST"
+	fi
+
+	# 10h. Credential exposure: what the payload would have taken from this host.
+	# INFO, but this is the rotation list after a confirmed hit.
+	local exposed=""
+	for f in "$HOME/.npmrc" "$HOME/.aws/credentials" "$HOME/.aws/config" "$HOME/.config/gh/hosts.yml" \
+	         "$HOME/.kube/config" "$HOME/.vault-token" "$HOME/.docker/config.json" \
+	         "$HOME/.ssh/id_rsa" "$HOME/.ssh/id_ed25519" /var/run/secrets/kubernetes.io/serviceaccount/token; do
+		[ -e "$f" ] && exposed="${exposed}${exposed:+, }${f#$HOME/}"
+	done
+	for v in NPM_TOKEN GITHUB_TOKEN GH_TOKEN AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN \
+	         VAULT_TOKEN KUBECONFIG STRIPE_SECRET_KEY SLACK_TOKEN ACTIONS_ID_TOKEN_REQUEST_TOKEN; do
+		eval "val=\${$v:-}"
+		[ -n "${val:-}" ] && exposed="${exposed}${exposed:+, }\$$v"
+	done
+	[ -n "$exposed" ] && add_finding "INFO" "credential-exposure" "$(hostname 2>/dev/null || echo host)" "readable by any preinstall script on this host, rotate these if a hit is confirmed: $exposed"
+
+	# 10i. Container and CI context, which raises the stakes of any hit above.
+	if [ -f /.dockerenv ] || grep -qE '(docker|containerd|kubepods)' /proc/1/cgroup 2>/dev/null; then
+		add_finding "INFO" "context" "container" 'running inside a container — a hit here means the image or the build is compromised'
+	fi
+	if [ -n "${GITHUB_ACTIONS:-}${CI:-}${TF_BUILD:-}${GITLAB_CI:-}" ]; then
+		add_finding "INFO" "context" "ci" 'running in CI — a hit here means the pipeline credentials are exposed'
+	fi
+}
+
+# ---------------------------------------------------------------------------
+# Reporting
+# ---------------------------------------------------------------------------
+
+json_escape() {
+	printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\t/ /g' -e 's/\r//g'
+}
+
+report_text() {
+	local total crit high med info sev check loc det icon colour
+	sort -u "$FINDINGS" -o "$FINDINGS" 2>/dev/null || { sort -u "$FINDINGS" > "$FINDINGS.s"; mv "$FINDINGS.s" "$FINDINGS"; }
+	total="$(wc -l < "$FINDINGS" | tr -d ' ')"
+	crit="$(awk -F'\t' '$1=="CRITICAL"' "$FINDINGS" | wc -l | tr -d ' ')"
+	high="$(awk -F'\t' '$1=="HIGH"' "$FINDINGS" | wc -l | tr -d ' ')"
+	med="$(awk -F'\t' '$1=="MEDIUM"' "$FINDINGS" | wc -l | tr -d ' ')"
+	info="$(awk -F'\t' '$1=="INFO"' "$FINDINGS" | wc -l | tr -d ' ')"
+
+	echo
+	printf '%s\n' "${C_BLD}Shai-Hulud Radar ${VERSION}${C_OFF}  —  scanned: ${TARGETS[*]}"
+	printf '%s\n' "IoC set: $(grep '^ioc_set_version|' "$IOC_DIR/manifest.txt" 2>/dev/null | cut -d'|' -f2)  |  checks run: ${CHECKS_RUN}${CHECKS_SKIPPED:+  |  skipped: $CHECKS_SKIPPED}"
+	echo
+
+	if [ "$QUIET" = 0 ] && [ "$total" -gt 0 ]; then
+		for sev in CRITICAL HIGH MEDIUM INFO; do
+			case "$sev" in
+				CRITICAL) colour="$C_RED"; icon="[CRIT]" ;;
+				HIGH) colour="$C_RED"; icon="[HIGH]" ;;
+				MEDIUM) colour="$C_YEL"; icon="[MED ]" ;;
+				*) colour="$C_BLU"; icon="[INFO]" ;;
+			esac
+			awk -F'\t' -v s="$sev" '$1==s' "$FINDINGS" | while IFS="$(printf '\t')" read -r _ check loc det; do
+				printf '%s %s %s\n' "${colour}${icon}${C_OFF}" "${C_BLD}${check}${C_OFF}" "$loc"
+				printf '        %s\n' "$det"
+			done
+		done
+		echo
+	fi
+
+	printf '%s\n' "${C_BLD}Summary${C_OFF}: ${crit} critical, ${high} high, ${med} medium, ${info} info"
+	if [ "$crit" -gt 0 ]; then
+		printf '%s\n' "${C_RED}${C_BLD}COMPROMISE INDICATED.${C_OFF} Treat every credential reachable from this host as stolen."
+		printf '%s\n' "Next: revoke npm and GitHub tokens, rotate cloud and Vault credentials, then read REMEDIATION in the README."
+	elif [ "$high" -gt 0 ]; then
+		printf '%s\n' "${C_RED}High-risk findings present.${C_OFF} Confirm each one before you rebuild anything."
+	elif [ "$med" -gt 0 ]; then
+		printf '%s\n' "${C_YEL}Medium-risk findings present.${C_OFF} Review them; most need a version or provenance check."
+	else
+		printf '%s\n' "${C_GRN}No Shai-Hulud indicators found.${C_OFF} A clean result is not proof of safety — keep the IoC set current."
+	fi
+}
+
+report_json() {
+	local first=1 sev check loc det
+	sort -u "$FINDINGS" -o "$FINDINGS" 2>/dev/null || { sort -u "$FINDINGS" > "$FINDINGS.s"; mv "$FINDINGS.s" "$FINDINGS"; }
+	printf '{\n'
+	printf '  "tool": "shai-hulud-radar",\n  "version": "%s",\n' "$VERSION"
+	printf '  "ioc_set": "%s",\n' "$(grep '^ioc_set_version|' "$IOC_DIR/manifest.txt" 2>/dev/null | cut -d'|' -f2)"
+	printf '  "host": "%s",\n' "$(json_escape "$(hostname 2>/dev/null || echo unknown)")"
+	printf '  "targets": ['
+	local t
+	for t in "${TARGETS[@]}"; do
+		[ "$first" = 1 ] || printf ', '
+		printf '"%s"' "$(json_escape "$t")"; first=0
+	done
+	printf '],\n'
+	printf '  "counts": { "critical": %s, "high": %s, "medium": %s, "info": %s },\n' \
+		"$(awk -F'\t' '$1=="CRITICAL"' "$FINDINGS" | wc -l | tr -d ' ')" \
+		"$(awk -F'\t' '$1=="HIGH"' "$FINDINGS" | wc -l | tr -d ' ')" \
+		"$(awk -F'\t' '$1=="MEDIUM"' "$FINDINGS" | wc -l | tr -d ' ')" \
+		"$(awk -F'\t' '$1=="INFO"' "$FINDINGS" | wc -l | tr -d ' ')"
+	printf '  "findings": [\n'
+	first=1
+	while IFS="$(printf '\t')" read -r sev check loc det; do
+		[ -z "${sev:-}" ] && continue
+		[ "$first" = 1 ] || printf ',\n'
+		printf '    { "severity": "%s", "check": "%s", "location": "%s", "detail": "%s" }' \
+			"$sev" "$(json_escape "$check")" "$(json_escape "$loc")" "$(json_escape "$det")"
+		first=0
+	done < "$FINDINGS"
+	[ "$first" = 0 ] && printf '\n'
+	printf '  ]\n}\n'
+}
+
+report_sarif() {
+	local first=1 sev check loc det level
+	sort -u "$FINDINGS" -o "$FINDINGS" 2>/dev/null || { sort -u "$FINDINGS" > "$FINDINGS.s"; mv "$FINDINGS.s" "$FINDINGS"; }
+	printf '{ "version": "2.1.0", "$schema": "https://json.schemastore.org/sarif-2.1.0.json", "runs": [ {\n'
+	printf '  "tool": { "driver": { "name": "shai-hulud-radar", "version": "%s", "informationUri": "https://github.com/unic/shai-hulud-radar" } },\n' "$VERSION"
+	printf '  "results": [\n'
+	while IFS="$(printf '\t')" read -r sev check loc det; do
+		[ -z "${sev:-}" ] && continue
+		case "$sev" in CRITICAL|HIGH) level="error" ;; MEDIUM) level="warning" ;; *) level="note" ;; esac
+		[ "$first" = 1 ] || printf ',\n'
+		printf '    { "ruleId": "%s", "level": "%s", "message": { "text": "%s: %s" }, "locations": [ { "physicalLocation": { "artifactLocation": { "uri": "%s" } } } ] }' \
+			"$(json_escape "$check")" "$level" "$sev" "$(json_escape "$det")" "$(json_escape "$loc")"
+		first=0
+	done < "$FINDINGS"
+	[ "$first" = 0 ] && printf '\n'
+	printf '  ]\n} ] }\n'
+}
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+if [ "${DO_HOST_ONLY:-0}" != 1 ]; then
+	for t in "${TARGETS[@]}"; do
+		if [ ! -d "$t" ] && [ ! -f "$t" ]; then
+			echo "ERROR: no such path: $t" >&2
+			exit 2
+		fi
+		note "discovering files under $t"
+		discover "$t"
+	done
+	sort -u "$ARTEFACT_FILES" > "$ARTEFACT_FILES.s" && mv "$ARTEFACT_FILES.s" "$ARTEFACT_FILES"
+	sort -u "$SOURCE_FILES" > "$SOURCE_FILES.s" && mv "$SOURCE_FILES.s" "$SOURCE_FILES"
+
+	# Directories holding a .hulud-radar-ignore marker are dropped. Security
+	# tooling, IoC databases and attack fixtures all contain the strings this
+	# scanner hunts; the marker stops them producing a wall of false alerts.
+	: > "$WORK/ignore_dirs.txt"
+	for t in "${TARGETS[@]}"; do
+		find "$t" -name '.hulud-radar-ignore' -print 2>/dev/null | sed 's|/\.hulud-radar-ignore$||' >> "$WORK/ignore_dirs.txt"
+	done
+	if [ -s "$WORK/ignore_dirs.txt" ]; then
+		for lst in "$ARTEFACT_FILES" "$SOURCE_FILES"; do
+			awk 'NR == FNR { d[++n] = $0; next }
+			     { for (i = 1; i <= n; i++) if (index($0, d[i] "/") == 1) next; print }' \
+				"$WORK/ignore_dirs.txt" "$lst" > "$lst.i" && mv "$lst.i" "$lst"
+		done
+		note "honoured $(wc -l < "$WORK/ignore_dirs.txt" | tr -d ' ') .hulud-radar-ignore marker(s)"
+	fi
+
+	if [ ${#EXCLUDES[@]} -gt 0 ]; then
+		for ex in "${EXCLUDES[@]}"; do
+			grep -v -F -- "$ex" "$ARTEFACT_FILES" > "$ARTEFACT_FILES.f" || true; mv "$ARTEFACT_FILES.f" "$ARTEFACT_FILES"
+			grep -v -F -- "$ex" "$SOURCE_FILES" > "$SOURCE_FILES.f" || true; mv "$SOURCE_FILES.f" "$SOURCE_FILES"
+		done
+	fi
+
+	check_artefact_files
+	check_hashes
+	check_install_hooks
+	check_ide_persistence
+	check_workflows
+	check_strings
+	check_packages
+	check_git
+	[ "$DO_HOST" = 1 ] && check_caches
+fi
+
+[ "$DO_HOST" = 1 ] && check_host
+
+case "$OUTPUT" in
+	json) report_json ;;
+	sarif) report_sarif ;;
+	*) report_text ;;
+esac
+
+# Exit code
+[ "$FAIL_ON" = "NEVER" ] && exit 0
+threshold="$(sev_rank "$FAIL_ON")"
+worst=0
+while IFS="$(printf '\t')" read -r sev _; do
+	r="$(sev_rank "${sev:-}")"
+	[ "$r" -gt "$worst" ] && worst="$r"
+done < "$FINDINGS"
+[ "$worst" -ge "$threshold" ] && exit 1
+exit 0

@@ -1,0 +1,13 @@
+__metadata:
+  version: 8
+  cacheKey: 10c0
+
+"cache-manager@npm:7.2.10":
+  version: 7.2.10
+  resolution: "cache-manager@npm:7.2.10"
+  checksum: 10c0/fake
+
+"lodash@npm:4.17.21":
+  version: 4.17.21
+  resolution: "lodash@npm:4.17.21"
+  checksum: 10c0/fake

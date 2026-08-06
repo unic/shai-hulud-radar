@@ -1,0 +1,12 @@
+Shai-Hulud Radar's own source tree.
+
+radar.sh, radar.ps1, iocs/ and test-cases/ all contain the filenames, hashes and
+strings the scanner hunts for. Without this marker, scanning a checkout of this
+repository — or any tree that vendors it, which CI templates do — would report
+the tool itself as infected.
+
+Any scanner run that finds this marker skips this directory and everything below
+it, and says so on the "honoured N .hulud-radar-ignore marker(s)" line.
+
+The test suite is unaffected: tests/run-tests.sh points at individual fixture
+directories, and copies the fixtures without markers where it needs to.

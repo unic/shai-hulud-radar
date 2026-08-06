@@ -1,0 +1,32 @@
+# Affected package families — name-only or namespace match = MEDIUM.
+# Use when the exact version list is incomplete: a match means "this dependency
+# belongs to a family the worm republished, check the resolved version's publish
+# date against 2026-08-04".
+# Fields: pattern|severity|label
+# A pattern ending in "/" matches a whole npm scope.
+
+# --- 2026-08 scopes with 30+ republished packages each ---
+@cacheable/|MEDIUM|keyv/cacheable family, maintainer account compromised 2026-08-04
+@keyv/|MEDIUM|keyv/cacheable family, maintainer account compromised 2026-08-04
+@onereach/|MEDIUM|100+ packages republished by the worm
+@or-sdk/|MEDIUM|150+ packages republished by the worm
+@servicetitan/|MEDIUM|300+ packages republished by the worm
+@ornikar/|MEDIUM|50+ packages republished by the worm
+@qlik/|MEDIUM|30+ packages republished by the worm
+@nebula.js/|MEDIUM|30+ packages republished by the worm
+@hubsync/|MEDIUM|packages republished by the worm
+
+# --- 2026-08 named community-spread packages, versions unconfirmed ---
+@deliveroo/reevent|MEDIUM|Community-spread infection reported, confirm the resolved version
+@picsart/ai-sdk|MEDIUM|Community-spread infection reported, confirm the resolved version
+@qlik/embed-runtime|MEDIUM|Community-spread infection reported, confirm the resolved version
+picasso.js|MEDIUM|Community-spread infection reported, confirm the resolved version
+
+# --- Legacy wave namespaces ---
+@ctrl/|INFO|Namespace hit by the 2025-09 wave
+@crowdstrike/|INFO|Namespace hit by the 2025-09 wave
+@zapier/|INFO|Namespace hit by the 2025-11 wave
+@posthog/|INFO|Namespace hit by the 2025-11 wave
+@asyncapi/|INFO|Namespace hit by the 2025-11 wave
+@postman/|INFO|Namespace hit by the 2025-11 wave
+@ensdomains/|INFO|Namespace hit by the 2025-11 wave

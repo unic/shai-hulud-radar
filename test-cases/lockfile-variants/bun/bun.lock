@@ -1,0 +1,8 @@
+{
+  "lockfileVersion": 1,
+  "packages": {
+    "keyv": ["keyv@6.0.0", { "dependencies": {} }, "sha512-fake"],
+    "lodash": ["lodash@4.17.21", {}, "sha512-fake"],
+    "ecto": ["ecto@5.0.1", {}, "sha512-fake"]
+  }
+}

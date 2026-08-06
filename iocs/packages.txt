@@ -1,0 +1,53 @@
+# Confirmed compromised package versions — exact "name:version" match = HIGH.
+# Fields: name:version
+# This seed list holds only versions confirmed in public reporting. The full
+# blast radius of the 2026-08 wave is ~868 packages / ~1381 versions, so run
+# `radar.sh --update` to merge the community feeds in iocs/feeds.txt.
+# Behavioural detection (droppers, hashes, IDE persistence) does not depend on
+# this list being complete.
+
+# --- 2026-08 "Here We Go Again": keyv / cacheable family ---
+keyv:6.0.0
+flat-cache:6.1.24
+file-entry-cache:11.1.6
+cacheable:2.5.1
+cacheable-request:13.0.20
+cache-manager:7.2.10
+ecto:5.0.1
+@cacheable/memory:2.2.1
+@cacheable/node-cache:3.1.2
+@cacheable/utils:2.5.1
+@cacheable/net:2.1.1
+@keyv/redis:6.0.0
+@keyv/mongo:6.0.0
+@keyv/postgres:6.0.0
+@keyv/mysql:6.0.0
+
+# --- 2026-08: community-spread (worm-republished) ---
+@hubsync/web-sdk-react:6.3.7
+@hubsync/web-sdk-react:6.3.8
+@hubsync/web-sdk-react:6.3.9
+@hubsync/web-sdk-react:6.3.10
+@hubsync/web-sdk-react:6.3.11
+@hubsync/web-sdk-react:6.3.12
+@hubsync/web-sdk-react:6.3.13
+@hubsync/web-sdk-react:6.3.14
+@hubsync/web-sdk-react:6.3.15
+@hubsync/web-sdk-react:6.3.16
+@hubsync/web-sdk-react:6.3.17
+@hubsync/web-sdk-react:6.3.18
+@hubsync/web-sdk-react:6.3.19
+@hubsync/web-sdk-react:6.3.20
+@hubsync/web-sdk-react:6.3.21
+@hubsync/web-sdk-react:6.3.22
+@hubsync/web-sdk-react:6.3.23
+@hubsync/web-sdk-react:6.3.24
+@hubsync/web-sdk-react:6.3.25
+@hubsync/web-sdk-react:6.3.26
+@hubsync/web-sdk-react:6.3.27
+@hubsync/web-sdk-react:6.3.28
+@hubsync/web-sdk-react:6.3.29
+@hubsync/web-sdk-react:6.3.30
+@hubsync/web-sdk-react:6.3.31
+@hubsync/web-sdk-react:6.3.32
+@hubsync/web-sdk-react:6.3.33

@@ -1,0 +1,57 @@
+# Shai-Hulud Radar gate for GitHub Actions.
+# Copy into .github/workflows/shai-hulud-radar.yml
+#
+# Runs on every push and pull request, and daily so a newly published IoC set
+# catches a dependency you already had.
+
+name: Shai-Hulud Radar
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: '17 5 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  security-events: write   # only needed for the SARIF upload step
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the code under test
+        uses: actions/checkout@v4
+
+      - name: Check out Shai-Hulud Radar
+        uses: actions/checkout@v4
+        with:
+          repository: unic/shai-hulud-radar
+          path: .radar
+
+      - name: Refresh the compromised package list
+        run: .radar/radar.sh --update
+        continue-on-error: true
+
+      - name: Scan the workspace
+        id: scan
+        run: |
+          .radar/radar.sh --sarif --no-colour --fail-on HIGH . > radar.sarif
+        continue-on-error: true
+
+      - name: Print the human report
+        if: always()
+        run: .radar/radar.sh --no-colour --fail-on NEVER .
+
+      - name: Upload SARIF to code scanning
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: radar.sarif
+
+      - name: Fail the build on high-risk findings
+        if: steps.scan.outcome == 'failure'
+        run: |
+          echo "::error::Shai-Hulud Radar found high-risk indicators. See the report above."
+          exit 1

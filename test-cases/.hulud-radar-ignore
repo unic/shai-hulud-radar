@@ -1,0 +1,3 @@
+These are deliberately malicious fixtures used by tests/run-tests.sh. They are
+inert samples, not an infection. Any scanner run that finds this marker skips
+this directory.

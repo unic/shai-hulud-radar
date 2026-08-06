@@ -1,0 +1,63 @@
+# Shai-Hulud Radar gate for Azure Pipelines.
+#
+# Two jobs, because the worm targets developer machines and build agents alike:
+# LinuxScan runs radar.sh, WindowsScan runs radar.ps1. Drop either if you only
+# build on one platform.
+
+trigger:
+  branches:
+    include: ['*']
+
+schedules:
+  - cron: '17 5 * * *'
+    displayName: Daily IoC re-scan
+    branches:
+      include: [main, develop]
+    always: true
+
+variables:
+  RADAR_REPO: https://github.com/unic/shai-hulud-radar.git
+  RADAR_REF: main
+
+jobs:
+  - job: LinuxScan
+    displayName: Shai-Hulud Radar (Linux)
+    pool:
+      vmImage: ubuntu-latest
+    steps:
+      - checkout: self
+      - script: git clone --depth 1 --branch $(RADAR_REF) $(RADAR_REPO) $(Agent.TempDirectory)/radar
+        displayName: Fetch Shai-Hulud Radar
+      - script: $(Agent.TempDirectory)/radar/radar.sh --update
+        displayName: Refresh the compromised package list
+        continueOnError: true
+      - script: |
+          set -o pipefail
+          $(Agent.TempDirectory)/radar/radar.sh --no-colour --fail-on HIGH "$(Build.SourcesDirectory)" | tee radar-report.txt
+        displayName: Scan the workspace
+      - script: $(Agent.TempDirectory)/radar/radar.sh --json --fail-on NEVER "$(Build.SourcesDirectory)" > radar-report.json
+        displayName: Write the JSON report
+        condition: always()
+      - publish: radar-report.json
+        artifact: shai-hulud-radar-linux
+        condition: always()
+
+  - job: WindowsScan
+    displayName: Shai-Hulud Radar (Windows)
+    pool:
+      vmImage: windows-latest
+    steps:
+      - checkout: self
+      - powershell: git clone --depth 1 --branch $(RADAR_REF) $(RADAR_REPO) "$(Agent.TempDirectory)\radar"
+        displayName: Fetch Shai-Hulud Radar
+      - powershell: |
+          & "$(Agent.TempDirectory)\radar\radar.ps1" -FailOn HIGH "$(Build.SourcesDirectory)"
+          if ($LASTEXITCODE -ne 0) { Write-Host "##vso[task.logissue type=error]Shai-Hulud Radar found high-risk indicators"; exit 1 }
+        displayName: Scan the workspace
+      - powershell: |
+          & "$(Agent.TempDirectory)\radar\radar.ps1" -Json -FailOn NEVER "$(Build.SourcesDirectory)" | Out-File -Encoding utf8 radar-report.json
+        displayName: Write the JSON report
+        condition: always()
+      - publish: radar-report.json
+        artifact: shai-hulud-radar-windows
+        condition: always()

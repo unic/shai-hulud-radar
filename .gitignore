@@ -1,0 +1,9 @@
+# Merged package list produced by --update; regenerate it rather than commit it.
+iocs/packages-merged.txt
+
+# Reports
+radar-report.*
+*.sarif
+
+.DS_Store
+Thumbs.db

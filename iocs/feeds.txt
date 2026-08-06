@@ -1,0 +1,5 @@
+# Upstream package lists merged by `radar.sh --update` / `radar.ps1 -Update`.
+# Fields: url|format
+# format=colon  ->  one "name:version" per line (Cobenian layout)
+# format=at     ->  one "name@version" per line
+https://raw.githubusercontent.com/Cobenian/shai-hulud-detect/refs/heads/main/compromised-packages.txt|colon

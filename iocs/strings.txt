@@ -1,0 +1,49 @@
+# Content signatures. Regex must stay inside the subset shared by POSIX ERE and
+# .NET regex: no lookaround, no non-greedy, no \d shorthand.
+# Fields: regex|severity|label
+#
+# Severity discipline: only signatures with a near-zero false-positive rate sit
+# at HIGH or above, because --fail-on MEDIUM is a documented CI gate. Anything
+# that also appears in documentation or in legitimate tooling sits at INFO.
+
+# --- 2026-08 campaign markers (near-zero false-positive rate) ---
+Shai-Hulud: Here We Go Again|CRITICAL|Campaign marker string (exfiltration repo description)
+thebeautifulmarchoftime|CRITICAL|Campaign marker string
+thebeautifulsnadsoftime|CRITICAL|Campaign marker string
+IfYouBlockThisAPIKeyItWillCrashTheLiveProductionServersOfAllThirdPartyClients|CRITICAL|Campaign marker string
+
+# --- 2026-08 infrastructure ---
+npm-cache\.com|CRITICAL|Fallback C2 endpoint (npm-cache.com:443/router)
+eth-mainnet\.nodereal\.io|HIGH|Ethereum RPC used to resolve the rotating C2 domain
+0xE1f2395ee43e45A1556EC6438a88c31B83493103|CRITICAL|Attacker Ethereum contract holding the C2 domain
+0x53ed5143|MEDIUM|Contract selector used to read the C2 domain
+bun-v1\.3\.13|HIGH|Pinned Bun release fetched by the dropper
+oven-sh/bun/releases/download|MEDIUM|Bun runtime download used by the dropper
+
+# --- 2026-08 dropper behaviour ---
+execFileSync\(.*Math_Symbol|CRITICAL|Dropper executing the payload through Bun
+execFileSync\(.*math_init|CRITICAL|Dropper executing the payload through Bun
+registry\.npmjs\.org/-/npm/v1/tokens|HIGH|Enumerates npm publish tokens (worm propagation step)
+registry\.npmjs\.org/-/whoami|MEDIUM|Validates a stolen npm token
+
+# --- Cloud metadata and secret-store harvesting ---
+169\.254\.169\.254|MEDIUM|EC2 instance metadata endpoint (IMDS credential theft)
+169\.254\.170\.2|MEDIUM|ECS task metadata endpoint (credential theft)
+/var/run/secrets/kubernetes\.io/serviceaccount|MEDIUM|Reads the Kubernetes service-account token
+/v1/sys/mounts|MEDIUM|Enumerates HashiCorp Vault KV mounts
+secretsmanager:ListSecrets|MEDIUM|Enumerates AWS Secrets Manager
+
+# --- Git and GitHub artefacts ---
+dependabot/github_actions/format/setup-formatter|HIGH|Branch name used by the worm
+chore: update config|INFO|Commit message used by the worm when planting IDE persistence
+claude@users\.noreply\.github\.com|INFO|Commit author spoofed by the worm
+
+# --- Legacy waves ---
+Sha1-Hulud: The Second Coming|CRITICAL|2025-11 campaign marker
+SHA1HULUD|HIGH|2025-11 malicious Actions runner label
+bb8ca5f6-4175-45d2-b042-fc9ebb8170b7|CRITICAL|2025-09 webhook.site exfiltration endpoint
+
+# --- Weak signals: real in a payload, common in documentation and CI ---
+ACTIONS_ID_TOKEN_REQUEST_TOKEN|INFO|Reads the Actions OIDC token — legitimate in publishing workflows, notable inside a dependency
+webhook\.site|INFO|Generic exfiltration endpoint used by the 2025-09 wave — also appears in documentation
+trufflehog|INFO|Credential scanner abused by the 2025-09 and 2025-11 waves — also a legitimate tool

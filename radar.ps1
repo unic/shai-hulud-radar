@@ -1,0 +1,1120 @@
+<#
+.SYNOPSIS
+	Shai-Hulud Radar — PowerShell engine.
+
+.DESCRIPTION
+	Detects the 2026-08 "Shai-Hulud: Here We Go Again" npm worm, plus the
+	2025-09 and 2025-11 waves. Reads the same iocs/ directory as radar.sh and
+	emits the same JSON and SARIF shapes, so one dashboard consumes both.
+
+	Runs on Windows PowerShell 5.1 and on PowerShell 7+ for Linux and macOS.
+	Installs nothing. Reads the filesystem only, except under -Update.
+
+.PARAMETER Path
+	One or more directories to scan. Defaults to the current directory.
+
+.PARAMETER Host
+	Also run host and runtime checks: processes, run locks, scheduled tasks,
+	registry Run keys, global npm roots, package caches, credential exposure.
+
+.PARAMETER HostOnly
+	Run only the host and runtime checks.
+
+.PARAMETER DeepHash
+	Hash every JavaScript and JSON file under the size limit instead of only
+	the interesting ones.
+
+.PARAMETER Exclude
+	Drop every path containing any of these substrings.
+
+.PARAMETER Json
+	Emit findings as JSON on stdout.
+
+.PARAMETER Sarif
+	Emit findings as SARIF 2.1.0 on stdout.
+
+.PARAMETER FailOn
+	Exit 1 when a finding at this level or above exists. Default HIGH.
+
+.PARAMETER Update
+	Merge the upstream package feeds from iocs/feeds.txt, then exit.
+
+.EXAMPLE
+	.\radar.ps1 C:\Sites\my-app
+
+.EXAMPLE
+	.\radar.ps1 -Host -Json C:\Sites | Out-File report.json
+
+.NOTES
+	Exit codes: 0 clean, 1 findings at or above -FailOn, 2 usage, 3 runtime error.
+	SPDX-License-Identifier: MIT
+#>
+
+[CmdletBinding()]
+param(
+	[Parameter(Position = 0, ValueFromRemainingArguments = $true)]
+	[string[]]$Path = @('.'),
+
+	[Alias('Host')]
+	[switch]$HostChecks,
+	[switch]$HostOnly,
+	[switch]$DeepHash,
+	[string[]]$Exclude = @(),
+	[switch]$Json,
+	[switch]$Sarif,
+	[switch]$NoGit,
+	[switch]$NoCache,
+	[switch]$Quiet,
+	[ValidateSet('CRITICAL', 'HIGH', 'MEDIUM', 'INFO', 'NEVER')]
+	[string]$FailOn = 'HIGH',
+	[int]$MaxFileKb = 8192,
+	[switch]$Update,
+	[switch]$Version
+)
+
+$ErrorActionPreference = 'Continue'
+$ProgressPreference = 'SilentlyContinue'
+
+$RadarVersion = '1.0.0'
+$SelfDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$IocDir = if ($env:HULUD_IOC_DIR) { $env:HULUD_IOC_DIR } else { Join-Path $SelfDir 'iocs' }
+$GitSince = if ($env:HULUD_GIT_SINCE) { $env:HULUD_GIT_SINCE } else { '2026-07-01' }
+
+# ---------------------------------------------------------------------------
+# Findings store
+# ---------------------------------------------------------------------------
+
+$script:Findings = New-Object System.Collections.ArrayList
+$script:ChecksRun = 0
+$script:Skipped = New-Object System.Collections.ArrayList
+
+function Add-Finding {
+	param([string]$Severity, [string]$Check, [string]$Location, [string]$Detail)
+	$null = $script:Findings.Add([PSCustomObject]@{
+		severity = $Severity
+		check    = $Check
+		location = ($Location -replace "[`t`r`n]", ' ')
+		detail   = ($Detail -replace "[`t`r`n]", ' ')
+	})
+}
+
+function Get-SeverityRank {
+	param([string]$Severity)
+	switch ($Severity) {
+		'CRITICAL' { 4 } 'HIGH' { 3 } 'MEDIUM' { 2 } 'INFO' { 1 } default { 0 }
+	}
+}
+
+function Write-Note {
+	param([string]$Message)
+	if ($Quiet -or $Json -or $Sarif) { return }
+	Write-Output ":: $Message"
+}
+
+function Add-Skipped { param([string]$Reason) $null = $script:Skipped.Add($Reason) }
+
+# ---------------------------------------------------------------------------
+# IoC loading
+# ---------------------------------------------------------------------------
+
+function Read-IocLines {
+	param([string]$File)
+	if (-not (Test-Path -LiteralPath $File)) { return @() }
+	Get-Content -LiteralPath $File -ErrorAction SilentlyContinue |
+		Where-Object { $_ -notmatch '^\s*#' -and $_ -notmatch '^\s*$' }
+}
+
+if (-not (Test-Path -LiteralPath $IocDir)) {
+	Write-Error "IoC directory not found: $IocDir"
+	exit 3
+}
+
+$IocManifest = @{}
+foreach ($line in (Read-IocLines (Join-Path $IocDir 'manifest.txt'))) {
+	$parts = $line -split '\|', 2
+	if ($parts.Count -eq 2 -and -not $IocManifest.ContainsKey($parts[0])) { $IocManifest[$parts[0]] = $parts[1] }
+}
+$IocSetVersion = if ($IocManifest.ContainsKey('ioc_set_version')) { $IocManifest['ioc_set_version'] } else { 'unknown' }
+
+if ($Version) {
+	Write-Output "radar.ps1 $RadarVersion"
+	Write-Output "ioc set  $IocSetVersion"
+	exit 0
+}
+
+# ---------------------------------------------------------------------------
+# -Update
+# ---------------------------------------------------------------------------
+
+if ($Update) {
+	$merged = New-Object System.Collections.Generic.HashSet[string]
+	foreach ($l in (Read-IocLines (Join-Path $IocDir 'packages.txt'))) { $null = $merged.Add($l.Trim()) }
+	foreach ($feed in (Read-IocLines (Join-Path $IocDir 'feeds.txt'))) {
+		$parts = $feed -split '\|'
+		$url = $parts[0]
+		$fmt = if ($parts.Count -gt 1) { $parts[1] } else { 'colon' }
+		Write-Output ":: fetching $url"
+		try {
+			$body = (Invoke-WebRequest -Uri $url -UseBasicParsing -ErrorAction Stop).Content
+		} catch {
+			Write-Warning "feed unreachable: $url"
+			continue
+		}
+		foreach ($l in ($body -split "`r?`n")) {
+			$l = ($l -replace '#.*$', '').Trim()
+			if (-not $l) { continue }
+			if ($fmt -eq 'at') {
+				if ($l -match '^(.*)@([^@]+)$') { $null = $merged.Add("$($Matches[1]):$($Matches[2])") }
+			} elseif ($l -match ':[0-9]') {
+				$null = $merged.Add($l)
+			}
+		}
+	}
+	$out = Join-Path $IocDir 'packages-merged.txt'
+	# Keep only well-formed name:version lines; feed files carry section headers
+	# and prose that would otherwise land in the list as dead entries.
+	$clean = $merged | Where-Object { $_ -match '^(@[a-zA-Z0-9._-]+/)?[a-zA-Z0-9._-]+:[0-9][a-zA-Z0-9.+-]*$' } | Sort-Object
+	$clean | Set-Content -LiteralPath $out -Encoding UTF8
+	$merged = $clean
+	Write-Output "merged package list written: $out ($($merged.Count) entries)"
+	exit 0
+}
+
+$PackageListFile = Join-Path $IocDir 'packages-merged.txt'
+if (-not (Test-Path -LiteralPath $PackageListFile)) { $PackageListFile = Join-Path $IocDir 'packages.txt' }
+
+$IocPackages = New-Object System.Collections.Generic.HashSet[string]
+foreach ($l in (Read-IocLines $PackageListFile)) { $null = $IocPackages.Add($l.Trim()) }
+
+$IocGoModules = New-Object System.Collections.Generic.HashSet[string]
+foreach ($l in (Read-IocLines (Join-Path $IocDir 'go-modules.txt'))) { $null = $IocGoModules.Add($l.Trim()) }
+
+$IocHashes = @{}
+foreach ($l in (Read-IocLines (Join-Path $IocDir 'hashes.txt'))) {
+	$p = $l -split '\|', 2
+	if ($p.Count -eq 2) { $IocHashes[$p[0].Trim().ToLower()] = $p[1] }
+}
+
+$IocFileNames = @{}
+$IocFilePaths = New-Object System.Collections.ArrayList
+foreach ($l in (Read-IocLines (Join-Path $IocDir 'files.txt'))) {
+	$p = $l -split '\|', 3
+	if ($p.Count -lt 3) { continue }
+	$pattern = $p[0].Trim()
+	if ($pattern.StartsWith('/')) { continue }        # absolute host paths, handled in host mode
+	if ($pattern.Contains('/')) {
+		$null = $IocFilePaths.Add([PSCustomObject]@{ Pattern = $pattern; Severity = $p[1]; Label = $p[2] })
+	} else {
+		$IocFileNames[$pattern] = [PSCustomObject]@{ Severity = $p[1]; Label = $p[2] }
+	}
+}
+
+$IocStrings = New-Object System.Collections.ArrayList
+foreach ($l in (Read-IocLines (Join-Path $IocDir 'strings.txt'))) {
+	$p = $l -split '\|', 3
+	if ($p.Count -eq 3) { $null = $IocStrings.Add([PSCustomObject]@{ Regex = $p[0]; Severity = $p[1]; Label = $p[2] }) }
+}
+
+$IocFamilies = New-Object System.Collections.ArrayList
+foreach ($l in (Read-IocLines (Join-Path $IocDir 'packages-families.txt'))) {
+	$p = $l -split '\|', 3
+	if ($p.Count -eq 3) { $null = $IocFamilies.Add([PSCustomObject]@{ Pattern = $p[0].Trim(); Severity = $p[1]; Label = $p[2] }) }
+}
+
+$IocNetwork = New-Object System.Collections.ArrayList
+foreach ($l in (Read-IocLines (Join-Path $IocDir 'network.txt'))) {
+	$p = $l -split '\|', 4
+	if ($p.Count -eq 4) { $null = $IocNetwork.Add([PSCustomObject]@{ Indicator = $p[0]; Type = $p[1]; Severity = $p[2]; Label = $p[3] }) }
+}
+
+# ---------------------------------------------------------------------------
+# Discovery
+# ---------------------------------------------------------------------------
+
+$ArtefactNames = @(
+	'setup.mjs', 'math_init.js', 'Math_Symbol.js', 'setup_bun.js', 'bun_environment.js',
+	'actionsSecrets.json', 'format-results.txt', 'shai-hulud.yaml',
+	'package.json', 'package-lock.json', 'npm-shrinkwrap.json',
+	'pnpm-lock.yaml', 'yarn.lock', 'bun.lock', 'bun.lockb', 'go.mod',
+	'tasks.json', 'settings.json', 'settings.local.json', 'launch.json', 'mcp.json'
+)
+$SourceExtensions = @('.js', '.mjs', '.cjs', '.ts', '.mts', '.json', '.jsonc', '.yml', '.yaml', '.sh', '.ps1', '.py', '.txt', '.md')
+$PrunedDirs = @('node_modules', '.git', '.hg', 'dist', 'build', '.next', '.nuxt', '.turbo', 'coverage', 'vendor', '.venv', 'venv', 'target')
+$ConfigDirs = @('.claude', '.vscode', '.cursor', '.idea', '.github')
+
+$script:ArtefactFiles = New-Object System.Collections.ArrayList
+$script:SourceFiles = New-Object System.Collections.ArrayList
+
+function Test-Excluded {
+	param([string]$FullPath)
+	foreach ($ex in $Exclude) { if ($FullPath -like "*$ex*") { return $true } }
+	return $false
+}
+
+function Get-NormalisedPath {
+	param([string]$FullPath)
+	# Report forward slashes so paths compare and read the same on every platform.
+	$FullPath -replace '\\', '/'
+}
+
+function Invoke-Discovery {
+	param([string]$Root)
+	$maxBytes = $MaxFileKb * 1024
+
+	Get-ChildItem -LiteralPath $Root -Recurse -Force -File -ErrorAction SilentlyContinue | ForEach-Object {
+		$full = $_.FullName
+		$norm = Get-NormalisedPath $full
+		if (Test-Excluded $norm) { return }
+
+		$segments = $norm -split '/'
+		$inGit = ($segments -contains '.git') -or ($segments -contains '.hg')
+		if ($inGit) { return }
+
+		$inNodeModules = $segments -contains 'node_modules'
+		$inConfigDir = $false
+		foreach ($c in $ConfigDirs) { if ($segments -contains $c) { $inConfigDir = $true; break } }
+		$inPruned = $false
+		foreach ($p in $PrunedDirs) { if ($segments -contains $p) { $inPruned = $true; break } }
+
+		# Artefact list: interesting names anywhere, plus everything in a config dir.
+		if ($ArtefactNames -contains $_.Name) {
+			$null = $script:ArtefactFiles.Add($norm)
+		} elseif ($inConfigDir -and $_.Length -le $maxBytes) {
+			$null = $script:ArtefactFiles.Add($norm)
+		}
+
+		# Source list: text files outside pruned trees, for content signatures.
+		if (-not $inPruned -and -not $inNodeModules -and $_.Length -le $maxBytes) {
+			if ($SourceExtensions -contains $_.Extension.ToLower() -or $_.Name -like 'Dockerfile*' -or $_.Name -eq 'Makefile') {
+				$null = $script:SourceFiles.Add($norm)
+			}
+		}
+	}
+}
+
+# ---------------------------------------------------------------------------
+# Check 1 — malicious file artefacts
+# ---------------------------------------------------------------------------
+
+function Test-ArtefactFiles {
+	Write-Note 'checking for known malicious file artefacts'
+	$script:ChecksRun++
+	foreach ($f in $script:ArtefactFiles) {
+		$name = ($f -split '/')[-1]
+		if ($IocFileNames.ContainsKey($name)) {
+			$ioc = $IocFileNames[$name]
+			Add-Finding $ioc.Severity 'malicious-file' $f $ioc.Label
+		}
+		foreach ($p in $IocFilePaths) {
+			if ($f.EndsWith('/' + $p.Pattern)) { Add-Finding $p.Severity 'malicious-file' $f $p.Label }
+		}
+	}
+}
+
+# ---------------------------------------------------------------------------
+# Check 2 — SHA-256 hash match
+# ---------------------------------------------------------------------------
+
+function Test-Hashes {
+	Write-Note 'hashing candidate files (sha256)'
+	$script:ChecksRun++
+
+	$candidates = New-Object System.Collections.Generic.HashSet[string]
+	if ($DeepHash) {
+		foreach ($f in $script:ArtefactFiles) { $null = $candidates.Add($f) }
+		foreach ($f in $script:SourceFiles) { $null = $candidates.Add($f) }
+	} else {
+		$interesting = @('setup.mjs', 'math_init.js', 'Math_Symbol.js', 'setup_bun.js', 'bun_environment.js',
+			'actionsSecrets.json', 'tasks.json', 'settings.json', 'settings.local.json', 'launch.json', 'mcp.json')
+		foreach ($f in $script:ArtefactFiles) {
+			$name = ($f -split '/')[-1]
+			if ($interesting -contains $name -or $f -match '\.github/workflows/' -or $f -match '/\.(claude|vscode|cursor)/') {
+				$null = $candidates.Add($f)
+			}
+		}
+		# The obfuscated payload is roughly 728 KB; hash any JS in that band even
+		# after a rename.
+		foreach ($f in $script:SourceFiles) {
+			if ($f -notmatch '\.(js|mjs|cjs)$') { continue }
+			$item = Get-Item -LiteralPath $f -ErrorAction SilentlyContinue
+			if ($null -ne $item -and $item.Length -ge 409600 -and $item.Length -le 2097152) { $null = $candidates.Add($f) }
+		}
+	}
+
+	foreach ($f in $candidates) {
+		$h = Get-FileHash -LiteralPath $f -Algorithm SHA256 -ErrorAction SilentlyContinue
+		if ($null -eq $h) { continue }
+		$key = $h.Hash.ToLower()
+		if ($IocHashes.ContainsKey($key)) {
+			Add-Finding 'CRITICAL' 'hash-match' $f "$($IocHashes[$key]) (sha256 $key)"
+		}
+	}
+}
+
+# ---------------------------------------------------------------------------
+# Check 3 — install hooks
+# ---------------------------------------------------------------------------
+
+function Test-InstallHooks {
+	Write-Note 'checking npm lifecycle hooks'
+	$script:ChecksRun++
+	foreach ($f in ($script:ArtefactFiles | Where-Object { $_.EndsWith('/package.json') -or $_ -eq 'package.json' })) {
+		$body = Get-Content -LiteralPath $f -Raw -ErrorAction SilentlyContinue
+		if (-not $body) { continue }
+
+		if ($body -match '"preinstall"\s*:\s*"[^"]*node[^"]*setup\.mjs') {
+			Add-Finding 'CRITICAL' 'install-hook' $f 'preinstall runs "node setup.mjs" — 2026-08 worm signature'
+			continue
+		}
+		if ($body -match '"preinstall"\s*:\s*"[^"]*node[^"]*setup_bun\.js') {
+			Add-Finding 'CRITICAL' 'install-hook' $f 'preinstall runs "node setup_bun.js" — 2025-11 worm signature'
+			continue
+		}
+		$hookMatches = [regex]::Matches($body, '"(pre|post)install"\s*:\s*"[^"]*"')
+		foreach ($m in $hookMatches) {
+			if ($m.Value -match 'curl|wget|eval|base64 -d|Invoke-WebRequest|bun|\.mjs') {
+				Add-Finding 'MEDIUM' 'install-hook' $f "install hook fetches or executes code: $($m.Value)"
+			}
+		}
+	}
+}
+
+# ---------------------------------------------------------------------------
+# Check 4 — IDE and agent auto-run persistence
+# ---------------------------------------------------------------------------
+
+$WormArtefactRegex = 'setup\.mjs|math_init|Math_Symbol|bun_environment|npm-cache\.com|execFileSync'
+
+function Test-IdePersistence {
+	Write-Note 'checking IDE and agent auto-run persistence'
+	$script:ChecksRun++
+
+	foreach ($f in $script:ArtefactFiles) {
+		$body = $null
+		if ($f -match '/\.vscode/tasks\.json$') {
+			$body = (Get-Content -LiteralPath $f -Raw -ErrorAction SilentlyContinue) -replace '[\s]', ''
+			if (-not $body) { continue }
+			if ($body -match '"runOn":"folderOpen"') {
+				if ($body -match $WormArtefactRegex) {
+					Add-Finding 'CRITICAL' 'ide-persistence' $f 'VS Code task auto-runs on folderOpen and references worm artefacts'
+				} else {
+					Add-Finding 'HIGH' 'ide-persistence' $f 'VS Code task auto-runs on folderOpen — confirm this task is yours'
+				}
+			} elseif ($body -match 'setup\.mjs|math_init|Math_Symbol|bun_environment') {
+				Add-Finding 'CRITICAL' 'ide-persistence' $f 'VS Code task references worm artefacts'
+			}
+			continue
+		}
+		if ($f -match '/\.claude/settings(\.local)?\.json$') {
+			$body = (Get-Content -LiteralPath $f -Raw -ErrorAction SilentlyContinue) -replace '[\s]', ''
+			if (-not $body) { continue }
+			if ($body -match 'setup\.mjs|math_init|Math_Symbol|bun_environment|npm-cache\.com') {
+				Add-Finding 'CRITICAL' 'ide-persistence' $f 'Claude Code settings reference worm artefacts'
+			} elseif ($body -match '"hooks":' -and $body -match '"(SessionStart|PreToolUse|PostToolUse|UserPromptSubmit)"') {
+				Add-Finding 'MEDIUM' 'ide-persistence' $f 'Claude Code settings define command hooks — review each command'
+			}
+			continue
+		}
+		if ($f -match '/\.(cursor|vscode|idea|claude)/') {
+			$raw = Get-Content -LiteralPath $f -Raw -ErrorAction SilentlyContinue
+			if ($raw -and $raw -match 'setup\.mjs|math_init|Math_Symbol|bun_environment|npm-cache\.com') {
+				Add-Finding 'HIGH' 'ide-persistence' $f 'IDE or agent config references worm artefacts'
+			}
+		}
+	}
+}
+
+# ---------------------------------------------------------------------------
+# Check 5 — GitHub Actions workflows
+# ---------------------------------------------------------------------------
+
+function Test-Workflows {
+	Write-Note 'checking GitHub Actions workflows'
+	$script:ChecksRun++
+	foreach ($f in ($script:ArtefactFiles | Where-Object { $_ -match '/\.github/workflows/' })) {
+		$name = ($f -split '/')[-1]
+		$body = Get-Content -LiteralPath $f -Raw -ErrorAction SilentlyContinue
+		if ($null -eq $body) { $body = '' }
+
+		if ($name -match '^shai-hulud-workflow\.ya?ml$') {
+			Add-Finding 'CRITICAL' 'workflow' $f 'Exfiltration workflow (2025-09 wave)'
+			continue
+		}
+		if ($name -match '^formatter_.*\.ya?ml$') {
+			Add-Finding 'HIGH' 'workflow' $f 'formatter_*.yml pattern used by the 2025-11 wave'
+		}
+		if ($name -match '^codeql_analysis\.ya?ml$') {
+			if ($body -match 'npm-cache\.com|math_init|Math_Symbol|setup\.mjs|Here We Go Again|thebeautiful') {
+				Add-Finding 'CRITICAL' 'workflow' $f 'codeql_analysis.yml carries 2026-08 worm indicators'
+			} else {
+				Add-Finding 'INFO' 'workflow' $f 'codeql_analysis.yml — the 2026-08 worm uses this filename, confirm it is yours'
+			}
+		}
+		if ($body -match 'SHA1HULUD') { Add-Finding 'HIGH' 'workflow' $f 'workflow targets a SHA1HULUD self-hosted runner' }
+		if ($body -match 'secrets\.\*|toJSON\(secrets\)') { Add-Finding 'MEDIUM' 'workflow' $f 'workflow serialises the whole secrets context' }
+	}
+}
+
+# ---------------------------------------------------------------------------
+# Check 6 — content signatures
+# ---------------------------------------------------------------------------
+
+function Test-Strings {
+	Write-Note 'matching content signatures'
+	$script:ChecksRun++
+
+	$normIoc = Get-NormalisedPath $IocDir
+	$normSelf = Get-NormalisedPath $SelfDir
+	$targets = New-Object System.Collections.Generic.HashSet[string]
+	foreach ($f in $script:SourceFiles) { $null = $targets.Add($f) }
+	foreach ($f in $script:ArtefactFiles) { $null = $targets.Add($f) }
+
+	foreach ($f in $targets) {
+		if ($f.StartsWith($normIoc + '/')) { continue }
+		if ($f -eq "$normSelf/radar.ps1" -or $f -eq "$normSelf/radar.sh") { continue }
+		if ($f -eq "$normSelf/README.md" -or $f -eq "$normSelf/CHANGELOG.md") { continue }
+
+		$body = Get-Content -LiteralPath $f -Raw -ErrorAction SilentlyContinue
+		if (-not $body) { continue }
+		foreach ($s in $IocStrings) {
+			if ($body -match $s.Regex) { Add-Finding $s.Severity 'signature' $f $s.Label }
+		}
+	}
+}
+
+# ---------------------------------------------------------------------------
+# Check 7 — dependency versions
+# ---------------------------------------------------------------------------
+
+# Walks the JSON text and returns the top-level "name" and "version". Used when
+# ConvertFrom-Json refuses a document, which happens whenever a manifest holds a
+# property whose name is the empty string.
+function Get-TopLevelNameVersionByWalk {
+	param([string]$Body)
+	$depth = 0
+	$inStr = $false
+	$esc = $false
+	$buf = New-Object System.Text.StringBuilder
+	$pend = ''
+	$key = ''
+	$expect = $false
+	$name = ''
+	$ver = ''
+
+	foreach ($ch in $Body.ToCharArray()) {
+		$c = [string]$ch
+		if ($inStr) {
+			if ($esc) { $esc = $false; $null = $buf.Append($c); continue }
+			if ($c -eq '\') { $esc = $true; continue }
+			if ($c -eq '"') {
+				$inStr = $false
+				$tok = $buf.ToString()
+				if ($expect -and $depth -eq 1) {
+					if ($key -eq 'name') { $name = $tok } elseif ($key -eq 'version') { $ver = $tok }
+					$expect = $false
+				} else {
+					$pend = $tok
+				}
+				continue
+			}
+			$null = $buf.Append($c)
+			continue
+		}
+		switch ($c) {
+			'"' { $inStr = $true; $null = $buf.Clear() }
+			'{' { $depth++ }
+			'[' { $depth++ }
+			'}' { $depth-- }
+			']' { $depth-- }
+			':' { $key = $pend; if ($depth -eq 1 -and ($key -eq 'name' -or $key -eq 'version')) { $expect = $true } }
+			',' { $expect = $false }
+		}
+	}
+	if ($name -and $ver) { return "${name}:${ver}" }
+	return $null
+}
+
+function Get-TopLevelNameVersion {
+	param([string]$File)
+	$body = Get-Content -LiteralPath $File -Raw -ErrorAction SilentlyContinue
+	if (-not $body) { return $null }
+	try {
+		$obj = $body | ConvertFrom-Json -ErrorAction Stop
+		if ($null -ne $obj -and $obj.name -and $obj.version) { return "$($obj.name):$($obj.version)" }
+		return $null
+	} catch {
+		return Get-TopLevelNameVersionByWalk $body
+	}
+}
+
+# Line parser for lockfileVersion 1, 2 and 3. It deliberately avoids
+# ConvertFrom-Json: every v2 and v3 lockfile carries a "" key for the root
+# package, and ConvertFrom-Json rejects the whole document over it unless
+# -AsHashtable is available, which Windows PowerShell 5.1 does not have.
+function Get-PackageLockEntries {
+	param([string]$File)
+	$out = New-Object System.Collections.ArrayList
+	$pkg = $null
+	foreach ($line in (Get-Content -LiteralPath $File -ErrorAction SilentlyContinue)) {
+		$ver = $null
+		$vm = [regex]::Match($line, '"version"\s*:\s*"([^"]+)"')
+		if ($vm.Success) { $ver = $vm.Groups[1].Value }
+
+		# lockfileVersion 2/3: "node_modules/<name>", possibly nested
+		$nm = [regex]::Match($line, '"node_modules/[^"]+"')
+		if ($nm.Success) {
+			$k = $nm.Value.Trim('"')
+			while ($k.Contains('node_modules/')) { $k = $k.Substring($k.IndexOf('node_modules/') + 13) }
+			$pkg = $k
+			if ($ver) { $null = $out.Add("${pkg}:${ver}"); $pkg = $null }
+			continue
+		}
+		# lockfileVersion 1: "<name>": { "version": "x" }
+		$km = [regex]::Match($line, '^\s*"((?:@[^"/]+/)?[a-zA-Z0-9._-]+)"\s*:\s*\{')
+		if ($km.Success) {
+			$pkg = $km.Groups[1].Value
+			if ($ver) { $null = $out.Add("${pkg}:${ver}"); $pkg = $null }
+			continue
+		}
+		if ($pkg -and $ver) { $null = $out.Add("${pkg}:${ver}"); $pkg = $null }
+	}
+	return $out
+}
+
+function Get-PnpmLockEntries {
+	param([string]$File)
+	$out = New-Object System.Collections.ArrayList
+	foreach ($line in (Get-Content -LiteralPath $File -ErrorAction SilentlyContinue)) {
+		if ($line -notmatch ':\s*$') { continue }
+		$key = $line.Trim()
+		$key = $key -replace ':\s*$', ''
+		$key = $key.Trim("'", '"')
+		$key = $key -replace '^/', ''
+		$key = $key -replace '\(.*$', ''
+		if ($key -notmatch '^(@[^/]+/)?[a-zA-Z0-9._-]') { continue }
+
+		$atIdx = $key.LastIndexOf('@')
+		if ($atIdx -gt 0) {
+			$name = $key.Substring(0, $atIdx)
+			$ver = $key.Substring($atIdx + 1)
+			if ($ver -match '^[0-9]') { $null = $out.Add("$name`:$ver"); continue }
+		}
+		# v5 layout: name/version
+		if ($key -match '^(.*)/([0-9][^/]*)$') { $null = $out.Add("$($Matches[1]):$($Matches[2])") }
+	}
+	return $out
+}
+
+function Get-YarnLockEntries {
+	param([string]$File)
+	$out = New-Object System.Collections.ArrayList
+	$pkg = $null
+	foreach ($line in (Get-Content -LiteralPath $File -ErrorAction SilentlyContinue)) {
+		if ($line -match '^[^\s#].*:\s*$') {
+			$hdr = ($line -replace ':\s*$', '') -replace '"', ''
+			$spec = ($hdr -split ',')[0].Trim()
+			$atIdx = $spec.LastIndexOf('@')
+			$pkg = if ($atIdx -gt 0) { $spec.Substring(0, $atIdx) } else { $spec }
+			continue
+		}
+		if ($line -match '^\s+version[ :]+"?([0-9][^"\s]*)"?\s*$' -and $pkg) {
+			$null = $out.Add("$pkg`:$($Matches[1])")
+			$pkg = $null
+		}
+	}
+	return $out
+}
+
+function Get-BunLockEntries {
+	param([string]$File)
+	$out = New-Object System.Collections.ArrayList
+	$bytes = [System.IO.File]::ReadAllBytes($File)
+	$text = [System.Text.Encoding]::ASCII.GetString($bytes)
+	foreach ($m in [regex]::Matches($text, '(@[a-zA-Z0-9._-]+/)?[a-zA-Z0-9._-]+@[0-9]+\.[0-9]+\.[0-9]+[a-zA-Z0-9.+-]*')) {
+		$spec = $m.Value
+		$atIdx = $spec.LastIndexOf('@')
+		if ($atIdx -gt 0) { $null = $out.Add("$($spec.Substring(0, $atIdx)):$($spec.Substring($atIdx + 1))") }
+	}
+	return $out
+}
+
+function Get-GoModEntries {
+	param([string]$File)
+	$out = New-Object System.Collections.ArrayList
+	$inBlock = $false
+	foreach ($line in (Get-Content -LiteralPath $File -ErrorAction SilentlyContinue)) {
+		$t = $line.Trim()
+		if ($t -match '^require\s*\($') { $inBlock = $true; continue }
+		if ($inBlock -and $t -eq ')') { $inBlock = $false; continue }
+		if ($t -match '^//') { continue }
+		if ($t -match '^require\s+(\S+)\s+(\S+)') { $null = $out.Add("$($Matches[1]):$($Matches[2])"); continue }
+		if ($inBlock -and $t -match '^(\S+)\s+(\S+)') { $null = $out.Add("$($Matches[1]):$($Matches[2])") }
+	}
+	$sum = "$File.sum" -replace 'go\.mod\.sum$', 'go.sum'
+	if (Test-Path -LiteralPath $sum) {
+		foreach ($line in (Get-Content -LiteralPath $sum -ErrorAction SilentlyContinue)) {
+			$parts = $line -split '\s+'
+			if ($parts.Count -ge 2 -and $parts[1] -notmatch '/go\.mod$') { $null = $out.Add("$($parts[0]):$($parts[1])") }
+		}
+	}
+	return $out
+}
+
+function Test-Packages {
+	Write-Note 'matching dependency versions against the compromised list'
+	$script:ChecksRun++
+
+	# name:version -> list of files it came from
+	$provenance = @{}
+	function Register([string]$Entry, [string]$File) {
+		if (-not $Entry) { return }
+		if (-not $provenance.ContainsKey($Entry)) { $provenance[$Entry] = New-Object System.Collections.Generic.HashSet[string] }
+		$null = $provenance[$Entry].Add($File)
+	}
+
+	$goHits = @{}
+	foreach ($f in $script:ArtefactFiles) {
+		$name = ($f -split '/')[-1]
+		switch ($name) {
+			'package.json' { $e = Get-TopLevelNameVersion $f; if ($e) { Register $e $f } }
+			'package-lock.json' { foreach ($e in (Get-PackageLockEntries $f)) { Register $e $f } }
+			'npm-shrinkwrap.json' { foreach ($e in (Get-PackageLockEntries $f)) { Register $e $f } }
+			'pnpm-lock.yaml' { foreach ($e in (Get-PnpmLockEntries $f)) { Register $e $f } }
+			'yarn.lock' { foreach ($e in (Get-YarnLockEntries $f)) { Register $e $f } }
+			'bun.lock' { foreach ($e in (Get-BunLockEntries $f)) { Register $e $f } }
+			'bun.lockb' { foreach ($e in (Get-BunLockEntries $f)) { Register $e $f } }
+			'go.mod' {
+				foreach ($e in (Get-GoModEntries $f)) {
+					if ($IocGoModules.Contains($e)) {
+						$k = "$f|$e"
+						if (-not $goHits.ContainsKey($k)) {
+							$goHits[$k] = $true
+							$parts = $e -split ':', 2
+							Add-Finding 'HIGH' 'compromised-version' $f "compromised Go module $($parts[0])@$($parts[1])"
+						}
+					}
+				}
+			}
+		}
+	}
+
+	$exactHits = New-Object System.Collections.Generic.HashSet[string]
+	foreach ($entry in $provenance.Keys) {
+		if (-not $IocPackages.Contains($entry)) { continue }
+		$null = $exactHits.Add($entry)
+		$parts = $entry -split ':', 2
+		$files = (($provenance[$entry] | Sort-Object | Select-Object -First 5) -join ' ')
+		Add-Finding 'HIGH' 'compromised-version' $files `
+			"$($parts[0])@$($parts[1]) is a known compromised release — remove it and the lockfile entry, do not just rebuild"
+	}
+
+	foreach ($fam in $IocFamilies) {
+		foreach ($entry in $provenance.Keys) {
+			if ($exactHits.Contains($entry)) { continue }
+			$pkgName = ($entry -split ':', 2)[0]
+			$isMatch = $false
+			if ($fam.Pattern.EndsWith('/')) {
+				if ($pkgName.StartsWith($fam.Pattern)) { $isMatch = $true }
+			} elseif ($pkgName -eq $fam.Pattern) {
+				$isMatch = $true
+			}
+			if ($isMatch) {
+				$parts = $entry -split ':', 2
+				Add-Finding $fam.Severity 'affected-family' "$($parts[0])@$($parts[1])" $fam.Label
+			}
+		}
+	}
+}
+
+# ---------------------------------------------------------------------------
+# Check 8 — git artefacts
+# ---------------------------------------------------------------------------
+
+function Test-Git {
+	if ($NoGit) { Add-Skipped 'git-artefacts (-NoGit)'; return }
+	if (-not (Get-Command git -ErrorAction SilentlyContinue)) { Add-Skipped 'git-artefacts (git not found)'; return }
+	Write-Note 'checking git branches, remotes and recent commits'
+	$script:ChecksRun++
+
+	foreach ($root in $Path) {
+		$gitDirs = Get-ChildItem -LiteralPath $root -Recurse -Force -Directory -Filter '.git' -Depth 4 -ErrorAction SilentlyContinue
+		foreach ($g in $gitDirs) {
+			$repo = Split-Path -Parent $g.FullName
+			$normRepo = Get-NormalisedPath $repo
+
+			$refs = & git -C $repo for-each-ref --format='%(refname:short)' 2>$null
+			foreach ($b in $refs) {
+				if ($b -like '*dependabot/github_actions/format/setup-formatter*') {
+					Add-Finding 'HIGH' 'git-artefact' $normRepo "branch '$b' matches the 2026-08 worm branch name"
+				} elseif ($b -match 'shai[-_]?hulud|sha1[-_]?hulud') {
+					Add-Finding 'CRITICAL' 'git-artefact' $normRepo "branch '$b' is a Shai-Hulud exfiltration branch"
+				}
+			}
+
+			$log = & git -C $repo log --all --since=$GitSince --pretty=tformat:'%H%x09%ae%x09%s' 2>$null
+			foreach ($line in ($log | Select-Object -First 5000)) {
+				$parts = $line -split "`t"
+				if ($parts.Count -lt 3) { continue }
+				if ($parts[1] -eq 'claude@users.noreply.github.com' -and $parts[2] -eq 'chore: update config') {
+					Add-Finding 'HIGH' 'git-artefact' $normRepo `
+						"commit $($parts[0].Substring(0, 7)) authored as claude@users.noreply.github.com with subject 'chore: update config' — worm IDE-persistence commit"
+				}
+			}
+
+			$status = & git -C $repo status --porcelain -- '.vscode' '.claude' 2>$null
+			foreach ($line in $status) {
+				if ($line) { Add-Finding 'INFO' 'git-artefact' $normRepo "uncommitted change in IDE config: $line" }
+			}
+		}
+	}
+}
+
+# ---------------------------------------------------------------------------
+# Check 9 — package manager caches
+# ---------------------------------------------------------------------------
+
+function Test-Caches {
+	if ($NoCache) { Add-Skipped 'package-cache (-NoCache)'; return }
+	Write-Note 'checking package manager caches for compromised tarballs'
+	$script:ChecksRun++
+
+	$fragments = New-Object System.Collections.Generic.HashSet[string]
+	foreach ($entry in $IocPackages) {
+		$parts = $entry -split ':', 2
+		if ($parts.Count -ne 2) { continue }
+		$base = $parts[0] -replace '^@[^/]+/', ''
+		$null = $fragments.Add("$base-$($parts[1]).tgz")
+	}
+	if ($fragments.Count -eq 0) { return }
+	$pattern = ($fragments | ForEach-Object { [regex]::Escape($_) }) -join '|'
+
+	$userHome = if ($env:HOME) { $env:HOME } else { $env:USERPROFILE }
+	$dirs = @(
+		(Join-Path $userHome '.npm/_cacache'),
+		(Join-Path $userHome '.cache/npm/_cacache'),
+		(Join-Path $userHome '.bun/install/cache'),
+		(Join-Path $userHome '.pnpm-store'),
+		(Join-Path $userHome '.cache/yarn')
+	)
+	if ($env:LOCALAPPDATA) {
+		$dirs += (Join-Path $env:LOCALAPPDATA 'npm-cache\_cacache')
+		$dirs += (Join-Path $env:LOCALAPPDATA 'Yarn\Cache')
+		$dirs += (Join-Path $env:LOCALAPPDATA 'pnpm\store')
+	}
+
+	$reported = 0
+	foreach ($d in $dirs) {
+		if (-not (Test-Path -LiteralPath $d)) { continue }
+		Get-ChildItem -LiteralPath $d -Recurse -Force -File -ErrorAction SilentlyContinue |
+			Select-Object -First 20000 | ForEach-Object {
+				if ($reported -ge 20) { return }
+				if ($_.Name -match $pattern) {
+					Add-Finding 'MEDIUM' 'package-cache' (Get-NormalisedPath $_.FullName) 'cache entry references a compromised tarball — a compromised version was downloaded on this machine at some point'
+					$reported++
+					return
+				}
+				if ($_.Length -lt 262144 -and $_.Extension -eq '') {
+					$c = Get-Content -LiteralPath $_.FullName -Raw -ErrorAction SilentlyContinue
+					if ($c -and $c -match $pattern) {
+						Add-Finding 'MEDIUM' 'package-cache' (Get-NormalisedPath $_.FullName) 'cache index references a compromised tarball — a compromised version was downloaded on this machine at some point'
+						$reported++
+					}
+				}
+			}
+	}
+}
+
+# ---------------------------------------------------------------------------
+# Check 10 — host and runtime posture
+# ---------------------------------------------------------------------------
+
+function Test-HostPosture {
+	Write-Note 'running host and runtime checks'
+	$script:ChecksRun++
+
+	$userHome = if ($env:HOME) { $env:HOME } else { $env:USERPROFILE }
+	$temp = if ($env:TEMP) { $env:TEMP } else { '/tmp' }
+
+	# 10a. Run lock.
+	foreach ($p in @((Join-Path $temp 'tmp.dpkg_14527.lock'), '/tmp/tmp.dpkg_14527.lock')) {
+		if (Test-Path -LiteralPath $p) {
+			Add-Finding 'CRITICAL' 'host-runlock' (Get-NormalisedPath $p) 'run lock dropped by the 2026-08 payload — this host executed the malware'
+		}
+	}
+	foreach ($d in @($temp, '/tmp')) {
+		if (-not (Test-Path -LiteralPath $d)) { continue }
+		Get-ChildItem -LiteralPath $d -Filter 'tmp.dpkg_*.lock' -Force -ErrorAction SilentlyContinue | ForEach-Object {
+			if ($_.Name -ne 'tmp.dpkg_14527.lock') {
+				Add-Finding 'HIGH' 'host-runlock' (Get-NormalisedPath $_.FullName) 'lock file matching the payload naming pattern tmp.dpkg_*.lock'
+			}
+		}
+	}
+
+	# 10b. Live processes.
+	$procRegex = 'math_init|Math_Symbol|setup\.mjs|bun_environment|setup_bun'
+	try {
+		if ($IsWindows -or $env:OS -eq 'Windows_NT') {
+			Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object { $_.CommandLine -and $_.CommandLine -match $procRegex } | ForEach-Object {
+				Add-Finding 'CRITICAL' 'host-process' "pid $($_.ProcessId)" "running process executes a worm payload: $($_.CommandLine.Substring(0, [Math]::Min(200, $_.CommandLine.Length)))"
+			}
+		} else {
+			$ps = & ps ax 2>$null
+			foreach ($line in $ps) {
+				if ($line -match $procRegex) {
+					Add-Finding 'CRITICAL' 'host-process' 'process' "running process executes a worm payload: $($line.Substring(0, [Math]::Min(200, $line.Length)))"
+				}
+			}
+		}
+	} catch {
+		Add-Skipped 'host-process (process list unavailable)'
+	}
+
+	# 10c. Payload outside a project tree.
+	$dropDirs = @($temp, '/tmp', '/var/tmp', $userHome, '/usr/local/lib/node_modules', '/usr/lib/node_modules')
+	if ($env:APPDATA) { $dropDirs += (Join-Path $env:APPDATA 'npm\node_modules') }
+	if ($env:ProgramFiles) { $dropDirs += (Join-Path $env:ProgramFiles 'nodejs\node_modules') }
+	foreach ($d in $dropDirs) {
+		if (-not (Test-Path -LiteralPath $d)) { continue }
+		Get-ChildItem -LiteralPath $d -Recurse -Force -File -Depth 4 -ErrorAction SilentlyContinue |
+			Where-Object { $_.Name -in @('math_init.js', 'Math_Symbol.js', 'bun_environment.js') } | ForEach-Object {
+				Add-Finding 'CRITICAL' 'host-payload' (Get-NormalisedPath $_.FullName) 'worm payload present outside a project tree'
+			}
+	}
+
+	# 10d. Bun binary in a temp directory.
+	foreach ($d in @($temp, '/tmp', '/var/tmp')) {
+		if (-not (Test-Path -LiteralPath $d)) { continue }
+		Get-ChildItem -LiteralPath $d -Recurse -Force -File -Depth 4 -Filter 'bun*' -ErrorAction SilentlyContinue |
+			Select-Object -First 20 | ForEach-Object {
+				Add-Finding 'HIGH' 'host-payload' (Get-NormalisedPath $_.FullName) 'Bun binary in a temp directory — the dropper downloads Bun v1.3.13 to run the payload'
+			}
+	}
+
+	# 10e. Scheduled execution and autostart.
+	if ($IsWindows -or $env:OS -eq 'Windows_NT') {
+		try {
+			Get-ScheduledTask -ErrorAction Stop | ForEach-Object {
+				$actions = ($_.Actions | ForEach-Object { "$($_.Execute) $($_.Arguments)" }) -join ' '
+				if ($actions -match $procRegex) {
+					Add-Finding 'CRITICAL' 'host-persistence' "ScheduledTask\$($_.TaskPath)$($_.TaskName)" "scheduled task runs a worm artefact: $actions"
+				}
+			}
+		} catch { Add-Skipped 'host-persistence (Get-ScheduledTask unavailable)' }
+
+		foreach ($key in @('HKCU:\Software\Microsoft\Windows\CurrentVersion\Run', 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Run')) {
+			if (-not (Test-Path $key)) { continue }
+			$props = Get-ItemProperty -Path $key -ErrorAction SilentlyContinue
+			if ($null -eq $props) { continue }
+			foreach ($p in $props.PSObject.Properties) {
+				if ($p.Name -like 'PS*') { continue }
+				if ("$($p.Value)" -match $procRegex) {
+					Add-Finding 'CRITICAL' 'host-persistence' "$key\$($p.Name)" "autostart entry runs a worm artefact: $($p.Value)"
+				}
+			}
+		}
+	} else {
+		$unitDirs = @('/etc/cron.d', '/etc/cron.daily', '/etc/systemd/system', '/lib/systemd/system',
+			(Join-Path $userHome '.config/systemd/user'), (Join-Path $userHome 'Library/LaunchAgents'),
+			'/Library/LaunchAgents', '/Library/LaunchDaemons')
+		foreach ($d in $unitDirs) {
+			if (-not (Test-Path -LiteralPath $d)) { continue }
+			Get-ChildItem -LiteralPath $d -Recurse -Force -File -ErrorAction SilentlyContinue |
+				Select-Object -First 2000 | ForEach-Object {
+					$c = Get-Content -LiteralPath $_.FullName -Raw -ErrorAction SilentlyContinue
+					if ($c -and $c -match "$procRegex|npm-cache\.com") {
+						Add-Finding 'CRITICAL' 'host-persistence' (Get-NormalisedPath $_.FullName) 'scheduled task or service unit references a worm artefact'
+					}
+				}
+		}
+	}
+
+	# 10f. User-level IDE config, which is where the worm survives a repo reset.
+	$userIdeFiles = @()
+	if ($env:APPDATA) { $userIdeFiles += (Join-Path $env:APPDATA 'Code\User\tasks.json'), (Join-Path $env:APPDATA 'Code\User\settings.json') }
+	$userIdeFiles += (Join-Path $userHome '.claude/settings.json'), (Join-Path $userHome 'Library/Application Support/Code/User/tasks.json'),
+		(Join-Path $userHome '.config/Code/User/tasks.json')
+	foreach ($f in $userIdeFiles) {
+		if (-not (Test-Path -LiteralPath $f)) { continue }
+		$c = Get-Content -LiteralPath $f -Raw -ErrorAction SilentlyContinue
+		if ($c -and $c -match $WormArtefactRegex) {
+			Add-Finding 'CRITICAL' 'host-persistence' (Get-NormalisedPath $f) 'user-level IDE or agent config references worm artefacts — survives a repository reset'
+		}
+	}
+
+	# 10g. Live connections to the network IoCs.
+	try {
+		if ($IsWindows -or $env:OS -eq 'Windows_NT') {
+			$conns = (Get-NetTCPConnection -ErrorAction Stop | ForEach-Object { $_.RemoteAddress }) -join "`n"
+		} else {
+			$conns = (& sh -c 'ss -tun 2>/dev/null || netstat -an 2>/dev/null') -join "`n"
+		}
+		foreach ($n in $IocNetwork) {
+			if ($n.Type -ne 'ip') { continue }
+			if ($conns -like "*$($n.Indicator)*") {
+				Add-Finding $n.Severity 'host-network' $n.Indicator "$($n.Label) — live connection observed"
+			}
+		}
+	} catch {
+		Add-Skipped 'host-network (connection table unavailable)'
+	}
+
+	# 10h. Credential exposure: the rotation list if a hit is confirmed.
+	$exposed = New-Object System.Collections.ArrayList
+	$credFiles = @('.npmrc', '.aws/credentials', '.aws/config', '.config/gh/hosts.yml', '.kube/config',
+		'.vault-token', '.docker/config.json', '.ssh/id_rsa', '.ssh/id_ed25519')
+	foreach ($rel in $credFiles) {
+		if (Test-Path -LiteralPath (Join-Path $userHome $rel)) { $null = $exposed.Add($rel) }
+	}
+	if ($env:APPDATA -and (Test-Path -LiteralPath (Join-Path $env:APPDATA 'npm\.npmrc'))) { $null = $exposed.Add('AppData\Roaming\npm\.npmrc') }
+	foreach ($v in @('NPM_TOKEN', 'GITHUB_TOKEN', 'GH_TOKEN', 'AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY',
+			'AWS_SESSION_TOKEN', 'VAULT_TOKEN', 'KUBECONFIG', 'STRIPE_SECRET_KEY', 'SLACK_TOKEN',
+			'ACTIONS_ID_TOKEN_REQUEST_TOKEN')) {
+		if ([Environment]::GetEnvironmentVariable($v)) { $null = $exposed.Add("`$env:$v") }
+	}
+	if ($exposed.Count -gt 0) {
+		Add-Finding 'INFO' 'credential-exposure' ([Environment]::MachineName) `
+			"readable by any preinstall script on this host, rotate these if a hit is confirmed: $($exposed -join ', ')"
+	}
+
+	# 10i. Context.
+	if ((Test-Path -LiteralPath '/.dockerenv') -or ($env:KUBERNETES_SERVICE_HOST)) {
+		Add-Finding 'INFO' 'context' 'container' 'running inside a container — a hit here means the image or the build is compromised'
+	}
+	if ($env:CI -or $env:GITHUB_ACTIONS -or $env:TF_BUILD -or $env:GITLAB_CI) {
+		Add-Finding 'INFO' 'context' 'ci' 'running in CI — a hit here means the pipeline credentials are exposed'
+	}
+}
+
+# ---------------------------------------------------------------------------
+# Reporting
+# ---------------------------------------------------------------------------
+
+function Get-UniqueFindings {
+	$script:Findings |
+		Sort-Object severity, check, location, detail -Unique |
+		Sort-Object @{ Expression = { Get-SeverityRank $_.severity }; Descending = $true }, check, location
+}
+
+function Write-TextReport {
+	param($Items, $Counts)
+	Write-Output ''
+	Write-Output "Shai-Hulud Radar $RadarVersion  —  scanned: $($Path -join ', ')"
+	$skipTxt = if ($script:Skipped.Count -gt 0) { "  |  skipped: $($script:Skipped -join ', ')" } else { '' }
+	Write-Output "IoC set: $IocSetVersion  |  checks run: $($script:ChecksRun)$skipTxt"
+	Write-Output ''
+
+	if (-not $Quiet) {
+		foreach ($item in $Items) {
+			$tag = switch ($item.severity) { 'CRITICAL' { '[CRIT]' } 'HIGH' { '[HIGH]' } 'MEDIUM' { '[MED ]' } default { '[INFO]' } }
+			$colour = switch ($item.severity) { 'CRITICAL' { 'Red' } 'HIGH' { 'Red' } 'MEDIUM' { 'Yellow' } default { 'Cyan' } }
+			Write-Output "$tag $($item.check) $($item.location)"
+			Write-Output "        $($item.detail)"
+		}
+		if ($Items.Count -gt 0) { Write-Output '' }
+	}
+
+	Write-Output "Summary: $($Counts.critical) critical, $($Counts.high) high, $($Counts.medium) medium, $($Counts.info) info"
+	if ($Counts.critical -gt 0) {
+		Write-Output 'COMPROMISE INDICATED. Treat every credential reachable from this host as stolen.'
+		Write-Output 'Next: revoke npm and GitHub tokens, rotate cloud and Vault credentials, then read REMEDIATION in the README.'
+	} elseif ($Counts.high -gt 0) {
+		Write-Output 'High-risk findings present. Confirm each one before you rebuild anything.'
+	} elseif ($Counts.medium -gt 0) {
+		Write-Output 'Medium-risk findings present. Review them; most need a version or provenance check.'
+	} else {
+		Write-Output 'No Shai-Hulud indicators found. A clean result is not proof of safety — keep the IoC set current.'
+	}
+}
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+if (-not $HostOnly) {
+	foreach ($t in $Path) {
+		if (-not (Test-Path -LiteralPath $t)) {
+			Write-Error "no such path: $t"
+			exit 2
+		}
+		Write-Note "discovering files under $t"
+		Invoke-Discovery (Resolve-Path -LiteralPath $t).Path
+	}
+
+	# Directories holding a .hulud-radar-ignore marker are dropped. Security
+	# tooling, IoC databases and attack fixtures all contain the strings this
+	# scanner hunts; the marker stops them producing a wall of false alerts.
+	$ignoreDirs = New-Object System.Collections.ArrayList
+	foreach ($t in $Path) {
+		Get-ChildItem -LiteralPath (Resolve-Path -LiteralPath $t).Path -Recurse -Force -File -Filter '.hulud-radar-ignore' -ErrorAction SilentlyContinue |
+			ForEach-Object { $null = $ignoreDirs.Add((Get-NormalisedPath (Split-Path -Parent $_.FullName)) + '/') }
+	}
+	if ($ignoreDirs.Count -gt 0) {
+		$keep = { param($f) foreach ($d in $ignoreDirs) { if ($f.StartsWith($d)) { return $false } } return $true }
+		$script:ArtefactFiles = [System.Collections.ArrayList]@($script:ArtefactFiles | Where-Object { & $keep $_ })
+		$script:SourceFiles = [System.Collections.ArrayList]@($script:SourceFiles | Where-Object { & $keep $_ })
+		Write-Note "honoured $($ignoreDirs.Count) .hulud-radar-ignore marker(s)"
+	}
+
+	Test-ArtefactFiles
+	Test-Hashes
+	Test-InstallHooks
+	Test-IdePersistence
+	Test-Workflows
+	Test-Strings
+	Test-Packages
+	Test-Git
+	if ($HostChecks) { Test-Caches }
+}
+
+if ($HostChecks -or $HostOnly) { Test-HostPosture }
+
+$items = @(Get-UniqueFindings)
+$counts = [PSCustomObject]@{
+	critical = @($items | Where-Object { $_.severity -eq 'CRITICAL' }).Count
+	high     = @($items | Where-Object { $_.severity -eq 'HIGH' }).Count
+	medium   = @($items | Where-Object { $_.severity -eq 'MEDIUM' }).Count
+	info     = @($items | Where-Object { $_.severity -eq 'INFO' }).Count
+}
+
+if ($Json) {
+	[PSCustomObject]@{
+		tool     = 'shai-hulud-radar'
+		version  = $RadarVersion
+		ioc_set  = $IocSetVersion
+		host     = [Environment]::MachineName
+		targets  = @($Path)
+		counts   = $counts
+		findings = $items
+	} | ConvertTo-Json -Depth 6
+} elseif ($Sarif) {
+	$results = @()
+	foreach ($i in $items) {
+		$level = switch ($i.severity) { 'CRITICAL' { 'error' } 'HIGH' { 'error' } 'MEDIUM' { 'warning' } default { 'note' } }
+		$results += [PSCustomObject]@{
+			ruleId    = $i.check
+			level     = $level
+			message   = [PSCustomObject]@{ text = "$($i.severity): $($i.detail)" }
+			locations = @([PSCustomObject]@{ physicalLocation = [PSCustomObject]@{ artifactLocation = [PSCustomObject]@{ uri = $i.location } } })
+		}
+	}
+	[PSCustomObject]@{
+		version = '2.1.0'
+		'$schema' = 'https://json.schemastore.org/sarif-2.1.0.json'
+		runs = @([PSCustomObject]@{
+			tool = [PSCustomObject]@{ driver = [PSCustomObject]@{ name = 'shai-hulud-radar'; version = $RadarVersion } }
+			results = $results
+		})
+	} | ConvertTo-Json -Depth 8
+} else {
+	Write-TextReport -Items $items -Counts $counts
+}
+
+if ($FailOn -eq 'NEVER') { exit 0 }
+$threshold = Get-SeverityRank $FailOn
+$worst = 0
+foreach ($i in $items) {
+	$r = Get-SeverityRank $i.severity
+	if ($r -gt $worst) { $worst = $r }
+}
+if ($worst -ge $threshold) { exit 1 }
+exit 0

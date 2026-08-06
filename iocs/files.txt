@@ -1,0 +1,36 @@
+# Malicious file artefacts.
+# Fields: pattern|severity|label
+# A pattern with no "/" matches the file basename.
+# A pattern with "/" matches the tail of the path (suffix match).
+# Severity: CRITICAL | HIGH | MEDIUM | INFO
+#
+# NOTE ON FALSE POSITIVES: "setup.mjs" is a plausible legitimate filename.
+# The scanner reports it as HIGH on its own and escalates to CRITICAL when the
+# hash matches, the file sits in .claude/ or .vscode/, or a preinstall hook
+# references it.
+
+# --- 2026-08 "Here We Go Again": dropper + payload ---
+setup.mjs|HIGH|Dropper used by the 2026-08 wave (downloads Bun, executes the payload)
+Math_Symbol.js|CRITICAL|First-generation credential-harvesting payload
+math_init.js|CRITICAL|Second-generation (worm-republished) credential-harvesting payload
+
+# --- 2026-08: IDE / agent persistence, the new infection mechanism ---
+.claude/setup.mjs|CRITICAL|Dropper planted in the Claude Code config directory
+.claude/math_init.js|CRITICAL|Payload planted in the Claude Code config directory
+.claude/Math_Symbol.js|CRITICAL|Payload planted in the Claude Code config directory
+.vscode/setup.mjs|CRITICAL|Dropper planted in the VS Code config directory
+.vscode/math_init.js|CRITICAL|Payload planted in the VS Code config directory
+.vscode/Math_Symbol.js|CRITICAL|Payload planted in the VS Code config directory
+
+# --- 2026-08: run marker and result artefacts ---
+format-results.txt|MEDIUM|Artefact left by the malicious formatter workflow
+/tmp/tmp.dpkg_14527.lock|CRITICAL|Host-level run lock dropped by the payload (host mode)
+
+# --- 2025-11 "The Second Coming" ---
+setup_bun.js|HIGH|Fake Bun installer dropper (2025-11 wave)
+bun_environment.js|CRITICAL|Obfuscated credential-harvesting payload (2025-11 wave)
+actionsSecrets.json|CRITICAL|Double-Base64 secrets exfiltration bundle (2025-11 wave)
+
+# --- 2025-09 first wave ---
+.github/workflows/shai-hulud-workflow.yml|CRITICAL|Exfiltration workflow (2025-09 wave)
+shai-hulud.yaml|HIGH|Exfiltration data file (2025-09 wave)
