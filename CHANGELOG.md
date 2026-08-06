@@ -4,6 +4,34 @@ All notable changes to Shai-Hulud Radar are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.2] - 2026-08-06
+
+### Added
+
+- **`ci/release-image.yml`** builds and publishes the scanner image to GitHub
+  Container Registry. `deploy/k8s-cronjob.yaml` had referenced
+  `ghcr.io/unic/shai-hulud-radar:latest` since it was written, but nothing ever
+  published there, so the manifest could only ever fail with `ImagePullBackOff` —
+  an aspirational reference presented as a working one.
+
+  A workflow rather than documented `docker push` commands, because a workflow's
+  built-in `GITHUB_TOKEN` can write packages while pushing from a laptop needs a
+  PAT with `write:packages`. It builds `linux/amd64` and `linux/arm64`, runs the
+  test suite before publishing, refuses to publish unless the git tag and both
+  engines agree on the version, and afterwards runs `--version` inside the
+  published image to confirm the tag describes what is in it.
+
+### Changed
+
+- **The manifest pins `1.8.1` instead of `latest`.** A scheduled security scan that
+  silently changes engine produces findings that cannot be attributed to a version.
+  Bumping it is now a deliberate edit.
+- The manifest carries a `BEFORE THIS WILL APPLY` preamble and a commented
+  `imagePullSecrets` block, since a private repository yields a private image. The
+  README explains publishing, pinning and the pull secret, and states plainly that
+  only the CronJob needs a registry at all — every other path clones the repository
+  and runs the script.
+
 ## [1.8.1] - 2026-08-06
 
 ### Fixed

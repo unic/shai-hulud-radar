@@ -7,6 +7,28 @@
 #
 #   kubectl apply -f deploy/k8s-cronjob.yaml
 #   kubectl -n security logs -l app=shai-hulud-radar --tail=200
+#
+# BEFORE THIS WILL APPLY
+#
+# 1. The image must exist. Nothing has been published to ghcr.io/unic/... by
+#    default, so this manifest fails with ImagePullBackOff until you build and push
+#    it. Copy ci/release-image.yml into .github/workflows/ and either push a `v*`
+#    tag or run the workflow by hand; it needs no personal access token, because a
+#    workflow's built-in GITHUB_TOKEN can write packages. Alternatively point the
+#    two `image:` fields at any registry you already run — an ACR, for instance.
+#
+# 2. The tag is pinned deliberately. `latest` on a security scanner means a
+#    scheduled job silently changes behaviour, and a finding cannot be traced to
+#    the engine that produced it. Bump these two lines when you publish a version;
+#    the workflow refuses to publish unless the tag matches VERSION in radar.sh.
+#
+# 3. A private repository yields a private image, so the namespace needs a pull
+#    secret and the pod spec needs to name it:
+#
+#      kubectl -n security create secret docker-registry ghcr \
+#        --docker-server=ghcr.io --docker-username=USER --docker-password=PAT
+#
+#    then uncomment the imagePullSecrets block below.
 
 apiVersion: batch/v1
 kind: CronJob
@@ -30,13 +52,16 @@ spec:
         spec:
           restartPolicy: Never
           automountServiceAccountToken: false
+          # Required while the repository, and therefore the image, is private.
+          # imagePullSecrets:
+          #   - name: ghcr
           # Refresh the compromised package list before each scan. The campaign
           # republishes continuously, so a scan against a week-old list
           # under-reports. Without this the scanner still runs and reports its
           # own staleness, but the list is only as fresh as the image.
           initContainers:
             - name: refresh-iocs
-              image: ghcr.io/unic/shai-hulud-radar:latest
+              image: ghcr.io/unic/shai-hulud-radar:1.8.2
               command: ["/opt/radar/radar.sh", "--update"]
               securityContext:
                 allowPrivilegeEscalation: false
@@ -55,7 +80,7 @@ spec:
               type: RuntimeDefault
           containers:
             - name: radar
-              image: ghcr.io/unic/shai-hulud-radar:latest
+              image: ghcr.io/unic/shai-hulud-radar:1.8.2
               imagePullPolicy: IfNotPresent
               args: ["--json", "--no-git", "--fail-on", "HIGH", "/scan"]
               securityContext:

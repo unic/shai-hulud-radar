@@ -396,9 +396,43 @@ Two things that bite in practice:
 the copy, so they work on distroless and scratch images with no shell, and nothing
 is executed inside the target.
 
-The `k8s-cronjob.yaml` manifest references `ghcr.io/unic/shai-hulud-radar:latest`
-as a placeholder — build and push the image to your own registry, then set that
-field.
+### Publishing the image
+
+Only `deploy/k8s-cronjob.yaml` needs a registry. Every other path — both engines,
+`scan-containers.sh`, `scan-k8s.sh`, the CI templates — clones the repository and
+runs the script, so skip this unless you want recurring in-cluster scans.
+
+Nothing is published by default, so the manifest fails with `ImagePullBackOff`
+until an image exists. `ci/release-image.yml` builds and pushes one to GitHub
+Container Registry:
+
+```bash
+cp ci/release-image.yml .github/workflows/
+git tag v1.8.2 && git push origin v1.8.2     # or run the workflow by hand
+```
+
+No personal access token is involved: a workflow's built-in `GITHUB_TOKEN` can
+write packages once `permissions: packages: write` is declared. Pushing from a
+laptop instead would need a PAT with `write:packages` — one more secret to hold and
+rotate. The workflow builds `linux/amd64` and `linux/arm64`, runs the test suite
+first, and refuses to publish unless the tag matches `VERSION` in `radar.sh`, so an
+image can always be traced to the engine inside it.
+
+To use a registry you already run — an ACR, for instance — change the two `image:`
+fields in the manifest and ignore the workflow entirely.
+
+**The tag is pinned, not `latest`.** A scheduled security scan that silently
+changes engine is a scan whose findings cannot be attributed. Bump the manifest
+deliberately when you publish.
+
+While the repository is private the image is too, so the namespace needs a pull
+secret and the pod spec must name it — there is a commented `imagePullSecrets`
+block in the manifest:
+
+```bash
+kubectl -n security create secret docker-registry ghcr \
+  --docker-server=ghcr.io --docker-username=USER --docker-password=PAT
+```
 
 ---
 
@@ -415,7 +449,7 @@ The JSON shape:
 ```json
 {
   "tool": "shai-hulud-radar",
-  "version": "1.8.1",
+  "version": "1.8.2",
   "ioc_set": "2026.08.06-5",
   "host": "build-agent-04",
   "targets": ["/scan"],
