@@ -227,6 +227,18 @@ if ($LASTEXITCODE -eq 0) { Ok '-FailOn NEVER always exits 0' } else { Bad '-Fail
 if ($LASTEXITCODE -eq 0) { Ok '-FailOn MEDIUM exits 0 on a clean project' } else { Bad '-FailOn MEDIUM exits 0 on a clean project' "got $LASTEXITCODE" }
 
 Write-Output ''
+Write-Output '== 8b. an unreadable repository is reported, not treated as clean'
+# A .git that git refuses. Without a probe the branch and commit loops yield
+# nothing and the check still counts as run, so the repository reads as clean.
+if (Get-Command git -ErrorAction SilentlyContinue) {
+	$out = & pwsh -NoProfile -File $Radar -Json (Join-Path $Cases 'broken-git') 2>$null
+	try { $r = ($out -join "`n") | ConvertFrom-Json } catch { $r = $null }
+	Assert-Has $r 'git-artefact' 'git refused to read this repository' 'a repository git cannot read is reported at MEDIUM'
+} else {
+	Write-Output '  SKIP  unreadable-repository check (git not installed)'
+}
+
+Write-Output ''
 Write-Output '== 9. host mode runs without error'
 $out = & pwsh -NoProfile -File $Radar -HostOnly -Json 2>$null
 try { $hr = ($out -join "`n") | ConvertFrom-Json } catch { $hr = $null }

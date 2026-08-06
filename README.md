@@ -283,6 +283,92 @@ The same maintainer's GitHub repositories feed the Go module proxy, so
 Nothing in this repository executes code it finds. The scanner image carries no
 Node.js runtime, so a payload it discovers cannot run there.
 
+### Run it in a container
+
+```bash
+docker build -f deploy/Dockerfile -t shai-hulud-radar .
+
+# Scan a checkout. Read-only mount: the scanner never writes to the target.
+docker run --rm -v /path/to/code:/scan:ro shai-hulud-radar /scan
+
+# JSON or SARIF for a pipeline
+docker run --rm -v /path/to/code:/scan:ro shai-hulud-radar --json /scan > report.json
+```
+
+**Pass git a safe-directory override, or the git checks silently do nothing.**
+Over a bind mount git often refuses with `detected dubious ownership`, because the
+files are owned by a different UID than the container user. The scanner reports
+that refusal as a MEDIUM finding rather than passing the repository as clean, but
+the checks still will not have run:
+
+```bash
+docker run --rm \
+  -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0='*' \
+  -v /path/to/code:/scan:ro shai-hulud-radar /scan
+```
+
+Refreshing the package list inside the image works without extra packages —
+BusyBox `wget` covers it:
+
+```bash
+docker run --rm --entrypoint /opt/radar/radar.sh shai-hulud-radar --update
+```
+
+That writes inside the container and is lost on exit, which is why
+`deploy/k8s-cronjob.yaml` runs `--update` in an init container sharing an
+`emptyDir` with the scanner. To keep a refreshed list locally, mount `iocs/`:
+
+```bash
+docker run --rm -v "$PWD/iocs:/opt/radar/iocs" \
+  --entrypoint /opt/radar/radar.sh shai-hulud-radar --update
+```
+
+The image runs fine fully locked down, which is how the CronJob runs it:
+
+```bash
+docker run --rm --read-only --tmpfs /tmp --user 65532:65532 \
+  --network none \
+  -v /path/to/code:/scan:ro shai-hulud-radar /scan
+```
+
+`--network none` is safe for a scan; only `--update` and `--verify` need the
+network.
+
+Two things that bite in practice:
+
+- **Docker Desktop only shares some host paths.** Mounting `/Applications` fails
+  with `mounts denied ... is not shared from the host` until you add it under
+  Settings → Resources → File Sharing. For installed desktop apps it is simpler to
+  run `./radar.sh --host-only` natively — it reads only, installs nothing, and the
+  suites cover the macOS system bash 3.2.
+- **A long scan outlives a killed wrapper.** `docker run` streaming to a pipe loses
+  its output if the client dies. For a big tree, run detached and write inside the
+  container:
+
+  ```bash
+  docker run -d --name radar-scan -v "$HOME/Sites:/scan:ro" -v /tmp/out:/out \
+    --entrypoint bash shai-hulud-radar -c \
+    '/opt/radar/radar.sh --json /scan > /out/report.json; echo done > /out/finished'
+  ```
+
+### Scan images and running services
+
+| Target | Command |
+| --- | --- |
+| A built image | `docker create --name t IMAGE && docker export t \| tar -x -C /tmp/img && ./radar.sh /tmp/img` |
+| Every running container | `./deploy/scan-containers.sh` |
+| One container, whole filesystem | `./deploy/scan-containers.sh --full NAME` |
+| Kubernetes pods | `./deploy/scan-k8s.sh -A`, plus `--ephemeral` for images without `tar` |
+| Recurring cluster scan | `kubectl apply -f deploy/k8s-cronjob.yaml` |
+
+`scan-containers.sh` and `scan-k8s.sh` copy application directories *out* and scan
+the copy, so they work on distroless and scratch images with no shell, and nothing
+is executed inside the target.
+
+The `k8s-cronjob.yaml` manifest references `ghcr.io/unic/shai-hulud-radar:latest`
+as a placeholder — build and push the image to your own registry, then set that
+field.
+
 ---
 
 ## Output formats
@@ -508,10 +594,10 @@ Verified on:
 
 | Platform | Suite | Result |
 | --- | --- | --- |
-| bash 5.2 on Alpine, BusyBox userland | `run-tests.sh` | 79/79 |
+| bash 5.2 on Alpine, BusyBox userland | `run-tests.sh` | 80/80, 81/81 with git installed |
 | bash 5.x on Debian 12, GNU coreutils | `run-tests.sh` | 71/71 — no curl, so the network assertions skip |
-| bash 3.2, the macOS system version | `run-tests.sh` | 79/79 |
-| PowerShell 7.4 on Ubuntu 22.04 arm64 | `run-tests.ps1` | 82/82, including engine parity |
+| bash 3.2, the macOS system version | `run-tests.sh` | 80/80 |
+| PowerShell 7.4 on Ubuntu 22.04 arm64 | `run-tests.ps1` | 83/83, including engine parity |
 | bash 5.2 with `--network none` | `run-tests.sh` | 73/73 — the network assertions skip or assert the offline path |
 
 Fixtures live in `test-cases/`. They are inert samples: no real payload, no real

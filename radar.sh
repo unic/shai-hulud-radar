@@ -22,7 +22,7 @@
 
 set -uo pipefail
 
-VERSION="1.5.0"
+VERSION="1.6.0"
 
 # ---------------------------------------------------------------------------
 # Locate self and the IoC set
@@ -1192,6 +1192,16 @@ check_git() {
 		find "$root" -maxdepth 4 -type d -name .git -print 2>/dev/null | while IFS= read -r gitdir
 		do
 			repo="${gitdir%/.git}"
+
+			# git can be present and still refuse: dubious ownership over a bind
+			# mount, a corrupt or partial .git, restrictive permissions. Without
+			# this probe the loops below simply yield nothing and the check still
+			# counts as run, so a repository nobody could read looks clean.
+			if ! git -C "$repo" rev-parse --git-dir >/dev/null 2>&1; then
+				add_finding "MEDIUM" "git-artefact" "$repo" \
+					"git refused to read this repository, so the branch and commit checks did not run here — $(git -C "$repo" rev-parse --git-dir 2>&1 | head -1 | cut -c1-160)"
+				continue
+			fi
 
 			git -C "$repo" for-each-ref --format='%(refname:short)' 2>/dev/null | while IFS= read -r b; do
 				case "$b" in

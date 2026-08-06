@@ -4,6 +4,24 @@ All notable changes to Shai-Hulud Radar are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.0] - 2026-08-06
+
+### Added
+
+- **An unreadable repository is now reported instead of passing as clean.** git can
+  be installed and still refuse — `detected dubious ownership` over a bind mount is
+  the common case, reproduced in the Ubuntu test image — and the branch and commit
+  loops then simply yielded nothing while the check still counted as run. Both
+  engines probe with `git rev-parse --git-dir` first and report a refusal at MEDIUM,
+  carrying git's own message. Fixture: `test-cases/broken-git/`.
+- **A container section in the README**, covering what a table row could not: the
+  `safe.directory` override without which the git checks silently do nothing, that
+  `--update` works in the image via BusyBox `wget`, mounting `iocs/` to keep a
+  refreshed list, running fully locked down (`--read-only --tmpfs /tmp --user
+  65532 --network none`), Docker Desktop's File Sharing restriction on paths such
+  as `/Applications`, running detached so a killed client does not discard a long
+  scan, and a table for images, running containers and pods.
+
 ## [1.5.0] - 2026-08-06
 
 Findings from running the app-bundle check natively against 70 installed macOS

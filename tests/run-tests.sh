@@ -256,6 +256,17 @@ bash "$RADAR" --no-colour --quiet --no-git --fail-on MEDIUM "$CASES/clean-projec
 [ $? = 0 ] && ok "--fail-on MEDIUM exits 0 on a clean project" || bad "--fail-on MEDIUM exits 0 on a clean project"
 
 echo
+echo "== 8b. an unreadable repository is reported, not treated as clean"
+# A .git that git refuses. Without a probe the branch and commit loops yield
+# nothing and the check still counts as run, so the repository reads as clean.
+if command -v git >/dev/null 2>&1; then
+	bash "$RADAR" --json --no-colour "$CASES/broken-git" > "$WORK/out.json" 2>/dev/null
+	assert_has git-artefact 'git refused to read this repository' "a repository git cannot read is reported at MEDIUM"
+else
+	echo "  SKIP  unreadable-repository check (git not installed)"
+fi
+
+echo
 echo "== 9. host mode runs without error"
 bash "$RADAR" --host-only --json --no-colour > "$WORK/out.json" 2>"$WORK/err.txt"
 if grep -q '"findings"' "$WORK/out.json"; then ok "--host-only produces a report"; else bad "--host-only produces a report" "$(head -5 "$WORK/err.txt")"; fi

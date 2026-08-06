@@ -77,7 +77,7 @@ param(
 $ErrorActionPreference = 'Continue'
 $ProgressPreference = 'SilentlyContinue'
 
-$RadarVersion = '1.5.0'
+$RadarVersion = '1.6.0'
 $SelfDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $IocDir = if ($env:HULUD_IOC_DIR) { $env:HULUD_IOC_DIR } else { Join-Path $SelfDir 'iocs' }
 $GitSince = if ($env:HULUD_GIT_SINCE) { $env:HULUD_GIT_SINCE } else { '2026-07-01' }
@@ -1111,6 +1111,19 @@ function Test-Git {
 		foreach ($g in $gitDirs) {
 			$repo = Split-Path -Parent $g.FullName
 			$normRepo = Get-NormalisedPath $repo
+
+			# git can be present and still refuse: dubious ownership over a bind
+			# mount, a corrupt or partial .git, restrictive permissions. Without
+			# this probe the loops below simply yield nothing and the check still
+			# counts as run, so a repository nobody could read looks clean.
+			$probe = & git -C $repo rev-parse --git-dir 2>&1
+			if ($LASTEXITCODE -ne 0) {
+				$reason = ($probe | Select-Object -First 1)
+				if ($reason.Length -gt 160) { $reason = $reason.Substring(0, 160) }
+				Add-Finding 'MEDIUM' 'git-artefact' $normRepo `
+					"git refused to read this repository, so the branch and commit checks did not run here — $reason"
+				continue
+			}
 
 			$refs = & git -C $repo for-each-ref --format='%(refname:short)' 2>$null
 			foreach ($b in $refs) {
