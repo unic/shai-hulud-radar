@@ -41,11 +41,16 @@ No linter and no formatter are configured. Indentation is tabs in both engines.
 ## Architecture
 
 **The two engines are a parity contract.** They emit the same `check` values and
-the same severity counts on the same input, and `tests/run-tests.ps1` section 11
+the same severity counts on the same input, and `tests/run-tests.ps1` section 13
 asserts it by running both and comparing reports. Any change to a check, a
 severity, or a detail string must land in `radar.sh` *and* `radar.ps1`, plus both
-suites. `tests/run-tests.ps1` carries exactly three assertions more than
-`run-tests.sh` — the parity checks — and that difference is deliberate.
+suites.
+
+The two suites deliberately differ in two places, so do not expect the totals to
+match: the three parity checks exist only in `run-tests.ps1`, because that is the
+image carrying both interpreters, and the stderr-cleanliness and
+stripped-environment assertions exist only in `run-tests.sh`, because they catch
+`set -u` and awk failures specific to the shell engine.
 
 **Checks are data-driven.** `iocs/*.txt` is `|`-delimited and read by both
 engines, so a new filename, hash, signature or package version is a data edit, not
@@ -87,26 +92,83 @@ the last two fields.
 
 ## Constraints that have already broken this code
 
+- **Never verify with stderr piped away.** This is the meta-lesson: two 1.7.0
+  regressions reached a user because every check ran as `... 2>/dev/null` or
+  `2>&1 | grep something`. Both shouted on stderr. Sections 9c and 9d of
+  `run-tests.sh` now assert the channel is empty rather than trusting anyone to
+  look. When timing or debugging, write the two streams to separate *files* —
+  zsh MULTIOS makes `2>&1 1>/dev/null` tee stdout to both destinations, which
+  will convince you the report is leaking onto stderr when it is not.
 - **Define shared helpers above the `--version` / `--verify` / `--update`
   branches.** Those branches exit before the IoC-loading section. Three bugs came
   from a helper defined below a branch that needed it. See the comment at
-  `radar.sh:253`.
+  `radar.sh:256`.
 - **`set -uo pipefail` is on.** Guard every environment reference —
   `${LOCALAPPDATA:-}`, not `$LOCALAPPDATA`. An unguarded one aborted the whole
   host check on non-Windows hosts in 1.7.1.
 - **bash 3.2 is a target** (macOS system bash). No associative arrays, no
   `mapfile`, no `readarray`, no `<<<`. None appear in `radar.sh` today.
-- **stderr must stay empty on a normal run.** Regression tests assert that for
-  three fixtures, for host mode, and for host mode under `env -i`. `--timing` and
-  `warn` are the only stderr writers, both opt-in or exceptional.
+- **stderr must stay empty on a normal run.** `--timing` is opt-in; `warn` and the
+  `--update` / `--verify` error paths are exceptional. A scan that reaches its
+  report must have written nothing there.
 - **`grep | grep -q` is a trap here.** The upstream `grep` takes SIGPIPE and
   `pipefail` reports a false failure. Use a single `awk` pass — that is why
   `assert_has` looks the way it does.
+- **Escape `/` inside an awk bracket expression.** `[A-Za-z0-9_.:/-]` closes the
+  regex literal and awk reports `nonterminated character class`. In 1.7.1 that
+  killed the bundle prefilter's awk pass, which then silently fell back to eleven
+  hardcoded entries with no campaign literals in it — a false negative introduced
+  while optimising.
+- **Check the value, not the exit code, of a platform-divergent utility.** GNU and
+  BusyBox take `stat -c %Y`, BSD and macOS take `stat -f %m`; trying them in
+  sequence is not enough, because BusyBox reads `-f` as *filesystem status* and
+  exits 0 with something that is not a timestamp. `date -r EPOCH` is BSD while GNU
+  and BusyBox want `date -d @EPOCH`. BusyBox `tr -c '[:print:]'` mangles binary
+  input, so binary matching uses `grep -a`. Every one of these was a real bug.
+- **A filename is not a verdict.** The payload was named after files that already
+  exist across npm: `regenerate-unicode-properties/General_Category/Math_Symbol.js`
+  is Unicode data present in most JavaScript projects, and `motion-dom`'s
+  `gestures/utils/setup.mjs` is a real module. Both names carry the `SUSPECT` tier
+  and are graded by content, with `iocs/allowlist.txt` dropping known-legitimate
+  paths. Fixtures for both live in `test-cases/false-positives/`.
+- **Never report the act of scanning.** `ps ax | grep 'math_init|Math_Symbol'`
+  matched a `ugrep` searching for those names and produced a CRITICAL on a clean
+  machine. The check now requires an interpreter executing the file and excludes
+  search and shell tooling. Same principle behind the root `.hulud-radar-ignore`.
+- **`ConvertFrom-Json` cannot read an npm lockfile.** Every `lockfileVersion` 2 and
+  3 file carries a `""` key for the root package, and `ConvertFrom-Json` rejects
+  the whole document over it unless `-AsHashtable` is available, which Windows
+  PowerShell 5.1 lacks. Both engines walk lockfiles structurally instead, tracking
+  the key that introduced each object, which also makes minified and
+  pretty-printed input give identical results — a line scan reported the root
+  version for a minified file and said nothing about it.
+- **An override must work where it is needed.** `HULUD_PS_COMMAND` was ignored
+  because the guard tested for `ps` before consulting it, so it failed on
+  `debian:12-slim`, which ships no procps — the one environment that needs an
+  override. Guard on the command actually used.
 - **Fixtures in `test-cases/` are inert** — no real payload, no obfuscated code,
   no network calls. They cannot match the published hashes in `iocs/hashes.txt`,
   so the hash test injects a fixture's own hash into a temporary IoC set.
 - **The root `.hulud-radar-ignore` stops the tool reporting itself.** Keep it. The
   suites point at individual fixture directories, so they are unaffected.
+
+## Writing tests here
+
+- **Bind the check and the expected text to the same finding.** `assert_has`
+  greps for both on one line, because checking them independently let an assertion
+  pass on two unrelated findings.
+- **Do not assert on totals when a finding has no path.** `ioc-freshness` describes
+  the IoC set rather than a scanned file, so no path-based marker or `--exclude`
+  can suppress it. Assert on locations instead.
+- **Exit 1 means findings, not failure.** Host mode legitimately exits 1 once
+  earlier tests have copied malicious fixtures into the temp directory.
+- **Never read the repository's own `iocs/` for a "no merged list" case.** That
+  test broke the moment anyone ran `--update`. Copy the directory and strip what
+  the test needs absent.
+- **Gate on the tool, not on the platform.** Assertions needing `git`, `curl` or
+  `ps` print `SKIP` when it is missing, which is why the totals differ per image.
+  A missing tool must never look like a failure — nor like a pass.
+- **Prove a regression test fails against the broken code** before keeping it.
 
 ## Releasing a change
 
@@ -114,9 +176,22 @@ the last two fields.
 2. Bump `ioc_set_version` in `iocs/manifest.txt` when the IoC set changes.
 3. Add a `CHANGELOG.md` entry — Keep a Changelog format, semver, and the existing
    entries explain *why* a fix mattered, not only what changed.
-4. Run both suites. Counts differ by environment because assertions that need a
-   missing tool skip rather than fail; both suite headers state their expected
-   counts.
+4. Run both suites across the images, not just one. Counts differ by environment
+   because assertions that need a missing tool skip rather than fail:
+
+   ```bash
+   for img in bash:5.2 bash:3.2 debian:12-slim; do
+     docker run --rm -v "$PWD:/w" -w /w "$img" bash tests/run-tests.sh | tail -1
+   done
+   docker run --rm --network none -v "$PWD:/w" -w /w bash:5.2 bash tests/run-tests.sh | tail -1
+   docker run --rm -v "$PWD:/w" -w /w hulud-radar-pwsh | tail -1
+   ```
+
+   `debian:12-slim` earns its place: no `git`, no `curl`, no `ps`, which is how the
+   `HULUD_PS_COMMAND` bug surfaced. `--network none` proves the OSV and feed paths
+   degrade rather than fail.
+5. Update the verified-platforms table in `README.md` with the new counts. It has
+   been stale twice.
 
 `README.md` documents every option, check identifier and limitation. Treat it as
 part of the deliverable: an option or check added without a README row is

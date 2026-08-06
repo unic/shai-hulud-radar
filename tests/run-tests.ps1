@@ -9,11 +9,12 @@
 
 	Exit 0 when every assertion passes.
 
-	Assertion count vs tests/run-tests.sh: the two suites cover the same ground,
-	assertion for assertion, except that the three parity checks at the end live
-	only here — this is the image that has both interpreters, so it is the only
-	one that can run both engines and compare them. Expect this suite to report
-	exactly three more assertions than run-tests.sh.
+	Assertion count vs tests/run-tests.sh: the two suites cover the same ground
+	except for two deliberate differences, so do not expect the totals to match.
+	The three parity checks at the end live only here, because this is the image
+	that carries both interpreters. The stderr-cleanliness and stripped-environment
+	assertions live only in run-tests.sh, because they exist to catch `set -u` and
+	awk failures specific to the shell engine.
 #>
 
 $ErrorActionPreference = 'Continue'
@@ -299,37 +300,6 @@ if ($null -ne $sr -and $sr.version -eq '2.1.0' -and $sr.runs[0].results.Count -g
 }
 
 Write-Output ''
-Write-Output '== 11. parity with radar.sh on the same fixture'
-$sh = Join-Path $Root 'radar.sh'
-if (Get-Command bash -ErrorAction SilentlyContinue) {
-	$target = Join-Path $Cases 'infected-2026-08'
-	$shJson = (& bash $sh --json --no-colour --no-git $target 2>$null) -join "`n"
-	$psJson = (& pwsh -NoProfile -File $Radar -Json -NoGit $target 2>$null) -join "`n"
-	try {
-		$a = $shJson | ConvertFrom-Json
-		$b = $psJson | ConvertFrom-Json
-		$aChecks = ($a.findings | ForEach-Object { $_.check } | Sort-Object -Unique) -join ','
-		$bChecks = ($b.findings | ForEach-Object { $_.check } | Sort-Object -Unique) -join ','
-		if ($aChecks -eq $bChecks) {
-			Ok "both engines report the same check set: $aChecks"
-		} else {
-			Bad 'both engines report the same check set' "sh=[$aChecks] ps=[$bChecks]"
-		}
-		foreach ($sev in @('critical', 'high')) {
-			if ($a.counts.$sev -eq $b.counts.$sev) {
-				Ok "both engines agree on the $sev count ($($a.counts.$sev))"
-			} else {
-				Bad "both engines agree on the $sev count" "sh=$($a.counts.$sev) ps=$($b.counts.$sev)"
-			}
-		}
-	} catch {
-		Bad 'parity comparison' "could not parse one of the reports: $_"
-	}
-} else {
-	Write-Output '  SKIP  parity (bash not available in this image)'
-}
-
-Write-Output ''
 Write-Output '== 11. IoC list freshness'
 # Seed-only: an isolated IoC directory with no merged list. Must not use the repo
 # default — a developer who has run -Update would otherwise fail this test.
@@ -414,6 +384,37 @@ if ($vrc -eq 3 -or -not ($vout -join "`n").Contains('source:')) {
 	if ($vrc -eq 1) { Ok '-Verify exits 1 on a malicious version' } else { Bad '-Verify exits 1 on a malicious version' "got $vrc" }
 	& pwsh -NoProfile -File $Radar -Verify keyv@5.3.1 > $null 2>&1
 	if ($LASTEXITCODE -eq 0) { Ok '-Verify exits 0 on a version OSV has nothing for' } else { Bad '-Verify exits 0 on a version OSV has nothing for' }
+}
+
+Write-Output ''
+Write-Output '== 13. parity with radar.sh on the same fixture'
+$sh = Join-Path $Root 'radar.sh'
+if (Get-Command bash -ErrorAction SilentlyContinue) {
+	$target = Join-Path $Cases 'infected-2026-08'
+	$shJson = (& bash $sh --json --no-colour --no-git $target 2>$null) -join "`n"
+	$psJson = (& pwsh -NoProfile -File $Radar -Json -NoGit $target 2>$null) -join "`n"
+	try {
+		$a = $shJson | ConvertFrom-Json
+		$b = $psJson | ConvertFrom-Json
+		$aChecks = ($a.findings | ForEach-Object { $_.check } | Sort-Object -Unique) -join ','
+		$bChecks = ($b.findings | ForEach-Object { $_.check } | Sort-Object -Unique) -join ','
+		if ($aChecks -eq $bChecks) {
+			Ok "both engines report the same check set: $aChecks"
+		} else {
+			Bad 'both engines report the same check set' "sh=[$aChecks] ps=[$bChecks]"
+		}
+		foreach ($sev in @('critical', 'high')) {
+			if ($a.counts.$sev -eq $b.counts.$sev) {
+				Ok "both engines agree on the $sev count ($($a.counts.$sev))"
+			} else {
+				Bad "both engines agree on the $sev count" "sh=$($a.counts.$sev) ps=$($b.counts.$sev)"
+			}
+		}
+	} catch {
+		Bad 'parity comparison' "could not parse one of the reports: $_"
+	}
+} else {
+	Write-Output '  SKIP  parity (bash not available in this image)'
 }
 
 Write-Output ''
