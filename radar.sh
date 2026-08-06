@@ -22,7 +22,7 @@
 
 set -uo pipefail
 
-VERSION="1.7.2"
+VERSION="1.7.3"
 
 # ---------------------------------------------------------------------------
 # Locate self and the IoC set

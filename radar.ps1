@@ -87,7 +87,7 @@ param(
 $ErrorActionPreference = 'Continue'
 $ProgressPreference = 'SilentlyContinue'
 
-$RadarVersion = '1.7.2'
+$RadarVersion = '1.7.3'
 $SelfDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $IocDir = if ($env:HULUD_IOC_DIR) { $env:HULUD_IOC_DIR } else { Join-Path $SelfDir 'iocs' }
 $GitSince = if ($env:HULUD_GIT_SINCE) { $env:HULUD_GIT_SINCE } else { '2026-07-01' }
@@ -665,7 +665,12 @@ function Get-BinaryMatches {
 	} finally {
 		if ($null -ne $fs) { $fs.Dispose() }
 	}
-	return $found
+	# The comma is load-bearing. PowerShell enumerates a collection on output, so
+	# `return $found` emits the set's *elements* — and an empty set emits nothing at
+	# all, leaving the caller with $null. That threw
+	# "You cannot call a method on a null-valued expression" for every bundle with
+	# no matches, which is most of them.
+	return ,$found
 }
 
 $BundleAppDirs = @('/Applications', '/opt', '/usr/lib', '/usr/share')
@@ -737,6 +742,10 @@ function Test-AppBundles {
 			continue
 		}
 		$hits = Get-BinaryMatches -File $b -Patterns $patternArray
+		# Belt and braces: the callee returns an unenumerated set, but a null here
+		# must never become an exception that a Continue error preference hides.
+		if ($null -eq $hits) { continue }
+		if ($hits.Count -eq 0) { continue }
 		$payloadHit = $hits.Contains(0)
 		# A bundle built before the campaign started cannot contain a trojanised
 		# release, so its date settles the question a family hit would otherwise

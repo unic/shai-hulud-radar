@@ -290,6 +290,35 @@ if (Get-Command sh -ErrorAction SilentlyContinue) {
 }
 
 Write-Output ''
+Write-Output '== 9c. a run emits nothing on stderr'
+# This suite passed for three versions while radar.ps1 threw on every clean
+# application bundle. $ErrorActionPreference = 'Continue' sent the exception to
+# stderr, the findings stayed at zero, and the "clean .asar" assertions were
+# satisfied by an engine that had crashed mid-check. Asserting the channel is quiet
+# is the only assertion that catches that shape, and it is not shell-specific:
+# PowerShell has its own silent failures.
+foreach ($t in @('clean-project', 'app-bundles/clean', 'app-bundles/infected', 'lockfile-variants/pnpm')) {
+	$errFile = Join-Path ([System.IO.Path]::GetTempPath()) ('err-' + [System.Guid]::NewGuid().ToString('N'))
+	& pwsh -NoProfile -File $Radar -Json -NoGit (Join-Path $Cases $t) > $null 2> $errFile
+	$errText = if (Test-Path $errFile) { (Get-Content -LiteralPath $errFile -Raw) } else { '' }
+	Remove-Item -Force $errFile -ErrorAction SilentlyContinue
+	if ([string]::IsNullOrWhiteSpace($errText)) {
+		Ok "no stderr output when scanning $t"
+	} else {
+		Bad "no stderr output when scanning $t" (($errText -split "`n")[0..1] -join ' / ')
+	}
+}
+$errFile = Join-Path ([System.IO.Path]::GetTempPath()) ('err-' + [System.Guid]::NewGuid().ToString('N'))
+& pwsh -NoProfile -File $Radar -HostOnly -Json > $null 2> $errFile
+$errText = if (Test-Path $errFile) { (Get-Content -LiteralPath $errFile -Raw) } else { '' }
+Remove-Item -Force $errFile -ErrorAction SilentlyContinue
+if ([string]::IsNullOrWhiteSpace($errText)) {
+	Ok 'no stderr output in host mode'
+} else {
+	Bad 'no stderr output in host mode' (($errText -split "`n")[0..1] -join ' / ')
+}
+
+Write-Output ''
 Write-Output '== 10. SARIF output is well formed'
 $out = & pwsh -NoProfile -File $Radar -Sarif -NoGit (Join-Path $Cases 'infected-2026-08') 2>$null
 try { $sr = ($out -join "`n") | ConvertFrom-Json } catch { $sr = $null }

@@ -414,7 +414,7 @@ The JSON shape:
 ```json
 {
   "tool": "shai-hulud-radar",
-  "version": "1.7.2",
+  "version": "1.7.3",
   "ioc_set": "2026.08.06-5",
   "host": "build-agent-04",
   "targets": ["/scan"],
@@ -648,7 +648,7 @@ Verified on:
 | bash 3.2, the macOS system version | `run-tests.sh` | 90/90 |
 | bash 5.x on Debian 12 slim, GNU coreutils | `run-tests.sh` | 81/81 — no `git`, `curl` or `ps`, so those assertions skip |
 | bash 5.2 with `--network none` | `run-tests.sh` | 83/83 — the network assertions skip or assert the offline path |
-| PowerShell 7.4 on Ubuntu 22.04 arm64 | `run-tests.ps1` | 87/87, including engine parity |
+| PowerShell 7.4 on Ubuntu 22.04 arm64 | `run-tests.ps1` | 92/92, including engine parity |
 
 The counts differ by environment because assertions that need a missing tool skip
 rather than fail. The PowerShell suite reports three more than `run-tests.sh` by

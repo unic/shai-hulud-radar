@@ -4,6 +4,33 @@ All notable changes to Shai-Hulud Radar are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.3] - 2026-08-06
+
+### Fixed
+
+- **`radar.ps1` threw on every application bundle with no matches**, reported from
+  a Windows 11 run: "You cannot call a method on a null-valued expression" at
+  `$hits.Contains(0)`. PowerShell enumerates a collection on output, so
+  `return $found` emits a `HashSet`'s elements and an empty set emits nothing at
+  all, leaving the caller with `$null`. The comma in `return ,$found` is
+  load-bearing. The call site also guards against null rather than trusting the
+  callee.
+
+  The bug had been present for three releases and reproduces on the shipped
+  fixtures in one command. `run-tests.ps1` passed throughout, because
+  `$ErrorActionPreference = 'Continue'` sent the exception to stderr, the findings
+  stayed at zero, and the "clean .asar" assertions were satisfied by an engine that
+  had crashed mid-check.
+
+### Added
+
+- **`run-tests.ps1` now asserts stderr is empty**, across four fixtures and host
+  mode — the assertion that would have caught the above on the day it was written.
+  1.7.2 added it to `run-tests.sh` only, on the stated grounds that it caught
+  "`set -u` and awk failures specific to the shell engine". That reasoning was
+  wrong: silent failure is not a property of shells. `CLAUDE.md` now records the
+  correction rather than the original claim.
+
 ## [1.7.2] - 2026-08-06
 
 Two regressions from 1.7.0, both reported from a real run, and both of a kind that

@@ -46,11 +46,19 @@ asserts it by running both and comparing reports. Any change to a check, a
 severity, or a detail string must land in `radar.sh` *and* `radar.ps1`, plus both
 suites.
 
-The two suites deliberately differ in two places, so do not expect the totals to
-match: the three parity checks exist only in `run-tests.ps1`, because that is the
-image carrying both interpreters, and the stderr-cleanliness and
-stripped-environment assertions exist only in `run-tests.sh`, because they catch
-`set -u` and awk failures specific to the shell engine.
+The two suites deliberately differ, so do not expect the totals to match: the three
+parity checks exist only in `run-tests.ps1`, because that is the image carrying both
+interpreters, and the stripped-environment assertion exists only in `run-tests.sh`,
+because `env -i` has no PowerShell equivalent.
+
+**Both suites assert stderr is empty.** An earlier version of this file claimed
+that check was shell-specific — "they catch `set -u` and awk failures specific to
+the shell engine" — and that was wrong. `radar.ps1` threw on every clean
+application bundle for three releases while `run-tests.ps1` passed:
+`$ErrorActionPreference = 'Continue'` sent the exception to stderr, findings stayed
+at zero, and the "clean .asar" assertions were satisfied by an engine that had
+crashed mid-check. Only a Windows user running it noticed. Silent failure is not a
+shell property.
 
 **Checks are data-driven.** `iocs/*.txt` is `|`-delimited and read by both
 engines, so a new filename, hash, signature or package version is a data edit, not
@@ -135,6 +143,11 @@ the last two fields.
   matched a `ugrep` searching for those names and produced a CRITICAL on a clean
   machine. The check now requires an interpreter executing the file and excludes
   search and shell tooling. Same principle behind the root `.hulud-radar-ignore`.
+- **PowerShell enumerates a collection on output.** `return $found` from a function
+  emits the set's *elements*, and an empty set emits nothing, so the caller gets
+  `$null` rather than an empty collection. Write `return ,$found`. This produced
+  "You cannot call a method on a null-valued expression" for every application
+  bundle with no matches, which is most of them, and the suite did not catch it.
 - **`ConvertFrom-Json` cannot read an npm lockfile.** Every `lockfileVersion` 2 and
   3 file carries a `""` key for the root package, and `ConvertFrom-Json` rejects
   the whole document over it unless `-AsHashtable` is available, which Windows
