@@ -977,20 +977,58 @@ check_app_bundles() {
 	note "inspecting $(wc -l < "$bundles" | tr -d ' ') application bundle(s)"
 	CHECKS_RUN=$((CHECKS_RUN + 1))
 
-	# One combined pattern file, so a clean bundle is read once instead of once
-	# per pattern. Reading 380 MB of bundles 24 times cost 76 seconds; a single
-	# pass costs one. Attribution only happens for bundles that actually hit,
-	# which on a normal machine is none.
-	local combined="$WORK/bundle_patterns.txt"
-	: > "$combined"
-	printf '%s\n' 'math_init\.js|Math_Symbol\.js|bun_environment\.js' >> "$combined"
-	printf '%s\n' 'node_modules/setup\.mjs|/setup\.mjs"' >> "$combined"
-	awk -F'|' '$2 != "INFO" && $2 != "MEDIUM" { print $1 }' "$STR_LIST" >> "$combined"
+	# Stage 1 is a fixed-string prefilter, and it has to be, because of how an
+	# .asar is shaped: it is binary with almost no newlines, so a 116 MB archive is
+	# effectively one line. `grep -E -f` with 31 patterns over that took 40 seconds
+	# on one bundle and 216 across nine, while `grep -F -f` over the same bytes
+	# takes under a second. BSD grep builds a single Aho-Corasick automaton for -F
+	# and does not for multiple -E patterns.
+	#
+	# The prefilter must not produce false negatives. A pattern that is a plain
+	# literal once `\.` is unescaped contributes itself; a pattern with real
+	# metacharacters contributes its longest literal run, and a regex cannot match
+	# a file that lacks its own longest literal substring, so a miss is sound.
+	# Stage 2 still applies the real patterns, and only runs for a bundle that got
+	# through here.
+	# Path patterns go in a separate list, matched against the archive header only.
+	# An .asar is a 16-byte prefix, a JSON directory listing, then the file bodies,
+	# so every packed path is in the header — typically under 2 MB even for a
+	# 116 MB archive. Matching paths there instead of over the whole archive is
+	# both exact and nearly free, and it keeps the body pattern count low, which is
+	# what actually governs the cost: 12 literals over 116 MB is immediate, 25 take
+	# 13 seconds, because BSD grep does not build one automaton for -F either.
+	local paths="$WORK/bundle_paths.txt"
+	: > "$paths"
+	printf 'math_init.js\nMath_Symbol.js\nbun_environment.js\nsetup.mjs\n' >> "$paths"
+
+	local literals="$WORK/bundle_literals.txt"
+	: > "$literals"
+	awk -F'|' '
+		$2 != "INFO" && $2 != "MEDIUM" {
+			pat = $1
+			gsub(/\\\./, ".", pat)
+			if (pat !~ /[][(){}*+?^$|\\]/) { print pat; next }
+			best = ""; cur = ""
+			n = length(pat)
+			for (i = 1; i <= n; i++) {
+				c = substr(pat, i, 1)
+				if (c ~ /[A-Za-z0-9_.:/-]/) { cur = cur c } else { cur = "" }
+				if (length(cur) > length(best)) best = cur
+			}
+			if (length(best) >= 4) print best
+		}
+	' "$STR_LIST" >> "$literals"
+	# Families must stay in the body list. Verified on a real bundle: Notion
+	# Calendar's archive carries "node_modules/keyv" in bundled code, not in the
+	# header listing, so a header-only family check silently lost that finding.
+	# The header list is an additional cheap check, never a replacement.
 	local fam
 	for fam in $BUNDLE_FAMILIES; do
-		printf 'node_modules/%s(/|")\n' "$fam" >> "$combined"
-		printf '"%s"[[:space:]]*:[[:space:]]*\{[[:space:]]*"files"\n' "$fam" >> "$combined"
+		printf 'node_modules/%s\n' "$fam" >> "$paths"
+		printf 'node_modules/%s\n' "$fam" >> "$literals"
 	done
+	sort -u "$literals" > "$literals.s" && mv "$literals.s" "$literals"
+	sort -u "$paths" > "$paths.s" && mv "$paths.s" "$paths"
 
 	local b mb regex severity label bmtime bdate
 	while IFS= read -r b; do
@@ -1001,8 +1039,27 @@ check_app_bundles() {
 			continue
 		fi
 
+		# The archive header, exactly. The 16-byte prefix is four little-endian
+		# uint32s; the fourth is the JSON header length. Falls back to 8 MB when the
+		# prefix cannot be read, which is enough for any real bundle's listing.
+		local hdr_len hdr_bytes
+		hdr_len="$(od -An -tu4 -N4 -j12 "$b" 2>/dev/null | tr -d ' ')"
+		case "${hdr_len:-}" in
+			''|*[!0-9]*) hdr_bytes=8388608 ;;
+			*) hdr_bytes=$((hdr_len + 16)) ;;
+		esac
+		head -c "$hdr_bytes" "$b" 2>/dev/null > "$WORK/bundle_header.bin"
+
 		# Stage 1: does this bundle match anything at all?
-		grep -a -q -E -f "$combined" "$b" 2>/dev/null || continue
+		_bt="$(date +%s)"
+		if grep -a -q -F -f "$paths" "$WORK/bundle_header.bin" 2>/dev/null \
+			|| grep -a -q -F -f "$literals" "$b" 2>/dev/null; then
+			[ "$TIMING" = 1 ] && printf 'timing:   bundle %s (%sMB) prefilter HIT in %ss\n' "${b##*/}" "${mb:-?}" "$(( $(date +%s) - _bt ))" >&2
+		else
+			[ "$TIMING" = 1 ] && printf 'timing:   bundle %s (%sMB) prefilter miss in %ss\n' "${b##*/}" "${mb:-?}" "$(( $(date +%s) - _bt ))" >&2
+			continue
+		fi
+		_bt="$(date +%s)"
 
 		# Stage 2: attribute the hits. Only reached by a bundle that matched.
 		bmtime="$(mtime_of "$b")"
@@ -1040,6 +1097,10 @@ check_app_bundles() {
 		# A bundle built before the campaign started cannot contain a trojanised
 		# release, so its date settles the question the finding would otherwise
 		# leave open.
+		# The whole archive, not just the header: a family path can appear in bundled
+		# code rather than in the listing, which is how Notion Calendar ships keyv.
+		# Only bundles that passed the prefilter reach this, so it is one archive in
+		# nine on a normal machine rather than all of them.
 		for fam in $BUNDLE_FAMILIES; do
 			grep -a -q -E -e "node_modules/$fam(/|\")" -e "\"$fam\"[[:space:]]*:[[:space:]]*\{[[:space:]]*\"files\"" "$b" 2>/dev/null || continue
 			if [ -n "${bmtime:-}" ] && [ -n "${CAMPAIGN_EPOCH:-}" ] && [ "$bmtime" -lt "$CAMPAIGN_EPOCH" ]; then
