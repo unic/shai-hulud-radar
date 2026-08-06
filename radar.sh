@@ -22,7 +22,7 @@
 
 set -uo pipefail
 
-VERSION="1.8.0"
+VERSION="1.8.1"
 
 # ---------------------------------------------------------------------------
 # Locate self and the IoC set
@@ -1371,10 +1371,26 @@ check_caches() {
 	note "checking package manager caches for compromised tarballs"
 	CHECKS_RUN=$((CHECKS_RUN + 1))
 
-	# Build tarball-name fragments: <basename>-<version>.tgz
+	# Two pattern sets, because the two things being searched are not the same.
+	#
+	# An npm cache index holds the full registry URL, so match the URL path and the
+	# scope survives: /@uipath/cli/-/cli-1.0.1.tgz. Matching the bare basename
+	# instead reported `cli-1.0.1.tgz` on a clean machine, because stripping the
+	# scope makes @uipath/cli:1.0.1 indistinguishable from any other cli@1.0.1 —
+	# six entries in the merged list collide that way.
+	awk -F: '{
+		n = $1; v = $2
+		if (n == "" || v == "") next
+		base = n; sub(/^@[^\/]+\//, "", base)
+		print "/" n "/-/" base "-" v ".tgz\t" n "@" v
+	}' "$PKG_LIST" | sort -u > "$WORK/tgz_urls.tsv"
+	cut -f1 "$WORK/tgz_urls.tsv" > "$WORK/tgz_urls.txt"
+
+	# A content-addressed store keeps only the basename, so scope cannot be
+	# recovered there. Those findings say so rather than implying certainty.
 	awk -F: '{ n = $1; v = $2; sub(/^@[^\/]+\//, "", n); if (n != "" && v != "") print n "-" v ".tgz" }' \
 		"$PKG_LIST" | sort -u > "$WORK/tgz_patterns.txt"
-	[ -s "$WORK/tgz_patterns.txt" ] || return 0
+	[ -s "$WORK/tgz_urls.txt" ] || return 0
 
 	# Content matters in exactly one place: npm's index-v5, whose small metadata
 	# files carry the tarball URL. npm's content-v2 holds the tarball bodies —
@@ -1391,15 +1407,18 @@ check_caches() {
 	         "${LOCALAPPDATA:-}/npm-cache/_cacache"; do
 		[ -n "$d" ] || continue
 		[ -d "$d/index-v5" ] || continue
-		grep -r -l -F -f "$WORK/tgz_patterns.txt" "$d/index-v5" 2>/dev/null | head -20 | while IFS= read -r hit; do
+		grep -r -l -F -f "$WORK/tgz_urls.txt" "$d/index-v5" 2>/dev/null | head -20 | while IFS= read -r hit; do
 			[ -z "$hit" ] && continue
-			# Name the tarball. A cache index file is named after a content hash, so
-			# reporting only its path leaves the reader with nothing to act on — they
-			# cannot tell which package, which version, or whether to care.
-			tgz="$(grep -o -F -f "$WORK/tgz_patterns.txt" "$hit" 2>/dev/null | sort -u | head -3 | tr '\n' ' ')"
-			tgz="${tgz% }"
+			# Name the package, scope included. A cache index file is named after a
+			# content hash, so reporting only its path leaves the reader with nothing
+			# to act on — not which package, not which version, not whether to care.
+			pkgs=""
+			for url in $(grep -o -F -f "$WORK/tgz_urls.txt" "$hit" 2>/dev/null | sort -u | head -3); do
+				name="$(awk -F'\t' -v u="$url" '$1 == u { print $2; exit }' "$WORK/tgz_urls.tsv")"
+				pkgs="${pkgs}${pkgs:+, }${name:-$url}"
+			done
 			add_finding "MEDIUM" "package-cache" "$hit" \
-				"npm cache index references ${tgz:-a compromised tarball} — that version was downloaded on this machine at some point; run --verify to confirm it is still flagged"
+				"npm cache index references ${pkgs:-a compromised release} — that version was downloaded on this machine at some point; run --verify ${pkgs%%,*} to confirm it is still flagged"
 		done
 	done
 
@@ -1411,7 +1430,7 @@ check_caches() {
 		find "$d" -type f -name '*.tgz' -print 2>/dev/null | while IFS= read -r f; do
 			base="${f##*/}"
 			grep -q -x -F "$base" "$WORK/tgz_patterns.txt" 2>/dev/null && \
-				add_finding "MEDIUM" "package-cache" "$f" "cached tarball is a compromised release — it was downloaded on this machine at some point"
+				add_finding "MEDIUM" "package-cache" "$f" "cached tarball ${base} matches a compromised release by filename — a content-addressed store does not record the scope, so confirm the package with --verify before acting"
 		done
 	done
 }

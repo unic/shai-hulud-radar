@@ -365,7 +365,15 @@ echo "== 9e. the package-cache finding names the tarball"
 # was also unreachable from any fixture until HULUD_NPM_CACHE existed, and it did
 # not run under --host-only at all.
 HULUD_NPM_CACHE="$CASES/npm-cache" bash "$RADAR" --host-only --json --no-colour > "$WORK/out.json" 2>"$WORK/stderr.txt"
-assert_has package-cache 'keyv-6.0.0.tgz' "the finding names the compromised tarball, not just the cache path"
+assert_has package-cache 'keyv@6.0.0' "the finding names the package and version, not just the cache path"
+# The scope must survive. Matching a bare basename made @uipath/cli:1.0.1
+# indistinguishable from any other cli@1.0.1, and reported cli-1.0.1.tgz on a clean
+# Windows machine. The fixture holds an unscoped cli@1.0.1, which is not in the list.
+if awk 'index($0, "\"check\": \"package-cache\"") > 0' "$WORK/out.json" | grep -q 'cli'; then
+	bad "an unscoped cli@1.0.1 does not match scoped @uipath/cli:1.0.1" "reported"
+else
+	ok "an unscoped cli@1.0.1 does not match scoped @uipath/cli:1.0.1"
+fi
 if [ -s "$WORK/stderr.txt" ]; then
 	bad "the cache check writes nothing to stderr" "$(head -2 "$WORK/stderr.txt")"
 else

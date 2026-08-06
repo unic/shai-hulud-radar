@@ -415,7 +415,7 @@ The JSON shape:
 ```json
 {
   "tool": "shai-hulud-radar",
-  "version": "1.8.0",
+  "version": "1.8.1",
   "ioc_set": "2026.08.06-5",
   "host": "build-agent-04",
   "targets": ["/scan"],

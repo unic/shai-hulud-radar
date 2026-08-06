@@ -4,6 +4,28 @@ All notable changes to Shai-Hulud Radar are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.1] - 2026-08-06
+
+### Fixed
+
+- **The npm cache check ignored package scope, and reported a clean machine.**
+  Naming the tarball in 1.8.0 immediately exposed why the finding had been
+  unactionable: the pattern was a bare basename, built by stripping the scope, so
+  `@uipath/cli:1.0.1` became `cli-1.0.1.tgz` and matched *any* `cli@1.0.1`. A
+  Windows VM with an unrelated `cli` in its cache was reported as having downloaded
+  a compromised release. Six entries in the merged list collide this way.
+
+  An npm cache index stores the full registry URL, so the check now matches
+  `/@uipath/cli/-/cli-1.0.1.tgz` and reports `@uipath/cli@1.0.1` — the scope
+  survives, and the finding names something `--verify` can take directly.
+
+  A content-addressed pnpm, yarn or bun store keeps only the basename, so scope
+  genuinely cannot be recovered there. Those findings now say so instead of
+  implying certainty.
+
+  Making the message honest is what made the bug visible. An unactionable finding
+  hides its own defects.
+
 ## [1.8.0] - 2026-08-06
 
 The `package-cache` finding survived every scan of this session as the one result

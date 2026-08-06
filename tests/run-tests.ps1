@@ -337,7 +337,15 @@ $env:HULUD_NPM_CACHE = (Join-Path $Cases 'npm-cache')
 $out = & pwsh -NoProfile -File $Radar -HostOnly -Json 2>$null
 Remove-Item Env:\HULUD_NPM_CACHE
 try { $r = ($out -join "`n") | ConvertFrom-Json } catch { $r = $null }
-Assert-Has $r 'package-cache' 'keyv-6.0.0.tgz' 'the finding names the compromised tarball, not just the cache path'
+Assert-Has $r 'package-cache' 'keyv@6.0.0' 'the finding names the package and version, not just the cache path'
+# The scope must survive. Matching a bare basename made @uipath/cli:1.0.1
+# indistinguishable from any other cli@1.0.1, and reported cli-1.0.1.tgz on a clean
+# Windows machine. The fixture holds an unscoped cli@1.0.1, which is not in the list.
+if ($r.findings | Where-Object { $_.check -eq 'package-cache' -and $_.detail -like '*cli*' }) {
+	Bad 'an unscoped cli@1.0.1 does not match scoped @uipath/cli:1.0.1' 'reported'
+} else {
+	Ok 'an unscoped cli@1.0.1 does not match scoped @uipath/cli:1.0.1'
+}
 
 Write-Output ''
 Write-Output '== 10. SARIF output is well formed'

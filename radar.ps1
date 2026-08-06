@@ -87,7 +87,7 @@ param(
 $ErrorActionPreference = 'Continue'
 $ProgressPreference = 'SilentlyContinue'
 
-$RadarVersion = '1.8.0'
+$RadarVersion = '1.8.1'
 $SelfDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $IocDir = if ($env:HULUD_IOC_DIR) { $env:HULUD_IOC_DIR } else { Join-Path $SelfDir 'iocs' }
 $GitSince = if ($env:HULUD_GIT_SINCE) { $env:HULUD_GIT_SINCE } else { '2026-07-01' }
@@ -1236,12 +1236,23 @@ function Test-Caches {
 	$script:ChecksRun++
 
 	# Exact-name set, not a 5,600-alternative regex.
+	# Two pattern sets, because the two things being searched are not the same.
+	#
+	# An npm cache index holds the full registry URL, so match the URL path and the
+	# scope survives: /@uipath/cli/-/cli-1.0.1.tgz. Matching the bare basename
+	# instead reported `cli-1.0.1.tgz` on a clean machine, because stripping the
+	# scope makes @uipath/cli:1.0.1 indistinguishable from any other cli@1.0.1.
+	#
+	# A content-addressed store keeps only the basename, so scope cannot be
+	# recovered there and those findings say so rather than implying certainty.
+	$urlToName = @{}
 	$fragments = New-Object System.Collections.Generic.HashSet[string]
 	foreach ($entry in $IocPackages) {
 		$parts = $entry -split ':', 2
 		if ($parts.Count -ne 2) { continue }
 		$base = $parts[0] -replace '^@[^/]+/', ''
 		$null = $fragments.Add("$base-$($parts[1]).tgz")
+		$urlToName["/$($parts[0])/-/$base-$($parts[1]).tgz"] = "$($parts[0])@$($parts[1])"
 	}
 	if ($fragments.Count -eq 0) { return }
 
@@ -1270,14 +1281,14 @@ function Test-Caches {
 			# reporting only its path leaves the reader with nothing to act on — they
 			# cannot tell which package, which version, or whether to care.
 			$matched = New-Object System.Collections.ArrayList
-			foreach ($frag in $fragments) {
-				if ($c.Contains($frag)) {
-					if ($matched.Count -lt 3) { $null = $matched.Add($frag) }
+			foreach ($url in $urlToName.Keys) {
+				if ($c.Contains($url)) {
+					if ($matched.Count -lt 3) { $null = $matched.Add($urlToName[$url]) }
 				}
 			}
 			if ($matched.Count -gt 0) {
 				Add-Finding 'MEDIUM' 'package-cache' (Get-NormalisedPath $_.FullName) `
-					"npm cache index references $($matched -join ' ') — that version was downloaded on this machine at some point; run -Verify to confirm it is still flagged"
+					"npm cache index references $($matched -join ', ') — that version was downloaded on this machine at some point; run -Verify $($matched[0]) to confirm it is still flagged"
 				$reported++
 			}
 		}
@@ -1300,7 +1311,8 @@ function Test-Caches {
 		if (-not (Test-Path -LiteralPath $d)) { continue }
 		Get-ChildItem -LiteralPath $d -Recurse -Force -File -Filter '*.tgz' -ErrorAction SilentlyContinue | ForEach-Object {
 			if ($fragments.Contains($_.Name)) {
-				Add-Finding 'MEDIUM' 'package-cache' (Get-NormalisedPath $_.FullName) 'cached tarball is a compromised release — it was downloaded on this machine at some point'
+				Add-Finding 'MEDIUM' 'package-cache' (Get-NormalisedPath $_.FullName) `
+					"cached tarball $($_.Name) matches a compromised release by filename — a content-addressed store does not record the scope, so confirm the package with -Verify before acting"
 			}
 		}
 	}
