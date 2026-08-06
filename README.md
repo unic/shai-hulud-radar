@@ -18,7 +18,9 @@ a SHA-256 tool (`sha256sum`, `shasum` or `openssl`), `git`, `curl` or `wget` for
 
 Neither engine installs anything, and neither needs `npm`, `node`, `jq` or
 network access. Both read the filesystem only. Network access happens on
-`--update` and `--verify` alone: the feeds in `iocs/feeds.txt`, and OSV.
+`--update` and `--verify` alone: the feeds in `iocs/feeds.txt`, and
+[OSV](https://osv.dev) — Open Source Vulnerabilities, the vulnerability database
+behind `osv.dev`, which carries malicious-package advisories under `MAL-` IDs.
 
 ---
 
@@ -77,10 +79,14 @@ One task per row, one option per row. Options compose exactly as you would expec
 ### Options
 
 `radar.sh --help` prints this. `radar.ps1` takes the same options in PowerShell
-form — `-Host`, `-HostOnly`, `-FailOn`, `-MaxBundleMb` and so on — with two
-differences: `-Host` is an alias of `-HostChecks`, because `$Host` is a reserved
-PowerShell variable, and there is no `-NoColour` since the PowerShell engine never
-emits ANSI codes.
+form — `-Host`, `-HostOnly`, `-FailOn`, `-MaxBundleMb` and so on — with three
+differences:
+
+- `-Host` is an alias of `-HostChecks`, because `$Host` is a reserved PowerShell
+  variable.
+- There is no `-NoColour`: the PowerShell engine never emits ANSI codes.
+- There is no `-Timing`, and `HULUD_TIMING` has no effect. Per-phase timing exists
+  only in `radar.sh`.
 
 | Option | Effect |
 | --- | --- |
@@ -110,7 +116,7 @@ Exit codes: `0` clean, `1` findings at or above `--fail-on`, `2` usage error,
 | `HULUD_IOC_DIR` | Use an alternative IoC set instead of `./iocs` |
 | `HULUD_MAX_IOC_AGE_DAYS` | Staleness threshold for the merged package list. Default 7 |
 | `HULUD_GIT_SINCE` | Widen the git history window. Default `2026-07-01` |
-| `HULUD_TIMING` | Set to `1` for the effect of `--timing` |
+| `HULUD_TIMING` | Set to `1` for the effect of `--timing`. `radar.sh` only |
 | `HULUD_PS_COMMAND` | Process-lister to use instead of `ps`. Needed on a host without procps, and used by the suites to inject a known process list |
 | `NO_COLOR` | Honoured, same as `--no-colour` |
 
@@ -513,9 +519,29 @@ Two things worth being deliberate about:
   the behavioural checks, not the list, as the primary detection. Verified on
   2026-08-06: the default feed covers this wave, `keyv:6.0.0` included.
 
-OSV is deliberately not a feed. Its bulk dump is ~218 MB and needs unzipping,
-which is wrong for a routine refresh; its per-package query is exactly right for
-settling one `affected-family` finding, which is what `--verify` does.
+### Why OSV, and why it is not a feed
+
+**OSV** stands for **Open Source Vulnerabilities**: the database and schema behind
+[osv.dev](https://osv.dev), which aggregates advisories across ecosystems and
+carries malicious-package reports — sourced largely from the OpenSSF
+[malicious-packages](https://github.com/ossf/malicious-packages) dataset — under
+`MAL-` identifiers. It is the closest thing to ground truth for "is this exact
+version malicious", which is precisely the question an `affected-family` finding
+leaves open. `--verify keyv@6.0.0` returns:
+
+```
+advisories:
+  MAL-2026-11524  MALICIOUS PACKAGE
+verdict: MALICIOUS — remove this version, revoke every credential the install could reach
+```
+
+It is deliberately *not* one of the feeds in `iocs/feeds.txt`. The bulk OSV dump is
+~218 MB and needs unzipping, which is the wrong shape for a routine refresh, while
+a single query answers one decision in milliseconds. So OSV is used per question,
+and the text feeds supply the bulk list.
+
+Absence of an advisory is not proof of safety — only that OSV has nothing yet —
+and `--verify` says so in its own output rather than reporting a clean bill.
 
 ### The rest of the IoC set
 

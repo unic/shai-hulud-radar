@@ -116,7 +116,8 @@ OPTIONS
                       Also writes iocs/packages-merged.meta recording the fetch
                       time and each feed's SHA-256, so a scan is traceable to the
                       list that produced it.
-  --verify NAME@VER   Ask OSV whether one exact version is malicious, then exit.
+  --verify NAME@VER   Ask OSV (Open Source Vulnerabilities, osv.dev) whether one
+                      exact version is malicious, then exit.
                       Use it to settle an "affected-family" finding. Exits 1 when
                       OSV has an advisory. Needs curl or wget.
   --version           Print the version and the IoC set version.

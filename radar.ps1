@@ -39,6 +39,11 @@
 .PARAMETER Update
 	Merge the upstream package feeds from iocs/feeds.txt, then exit.
 
+.PARAMETER Verify
+	Ask OSV (Open Source Vulnerabilities, osv.dev) whether one exact NAME@VERSION
+	is malicious, then exit. Exits 1 when an advisory exists. Use it to settle an
+	"affected-family" finding, where the family is known but the version is not.
+
 .EXAMPLE
 	.\radar.ps1 C:\Sites\my-app
 
