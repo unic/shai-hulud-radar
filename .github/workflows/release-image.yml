@@ -34,12 +34,23 @@ permissions:
 jobs:
   publish:
     runs-on: ubuntu-latest
+    # An explicit ceiling, because the first run of this workflow hung and was
+    # cancelled at fifteen minutes with no step-level failure recorded, which is
+    # about the least diagnosable outcome available. A hang should fail, and say so.
+    timeout-minutes: 30
     steps:
       - name: Check out
         uses: actions/checkout@v4
 
       - name: Derive the version from radar.sh
         id: version
+        # Inputs reach the script through env, never through ${{ }} interpolation
+        # into the shell. A workflow_dispatch input is set by a collaborator rather
+        # than by a stranger, but interpolating it would still splice attacker-chosen
+        # text into a shell command, and a supply-chain scanner is a poor place to
+        # keep that pattern.
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
           # The image tag must match what the scanner reports, or a finding cannot
@@ -50,15 +61,21 @@ jobs:
             echo "::error::radar.sh says $file_version but radar.ps1 says $ps_version — the engines must agree before an image is published"
             exit 1
           fi
-          input='${{ inputs.tag }}'
-          tag="${input:-$file_version}"
-          if [ -n "${GITHUB_REF_NAME:-}" ] && [ "${GITHUB_REF_TYPE:-}" = tag ]; then
+          tag="${INPUT_TAG:-$file_version}"
+          if [ "${GITHUB_REF_TYPE:-}" = tag ] && [ -n "${GITHUB_REF_NAME:-}" ]; then
             tag="${GITHUB_REF_NAME#v}"
             if [ "$tag" != "$file_version" ]; then
               echo "::error::git tag $GITHUB_REF_NAME does not match VERSION $file_version in radar.sh"
               exit 1
             fi
           fi
+          # A tag becomes part of an image reference, so constrain it rather than
+          # trusting whatever arrived.
+          case "$tag" in
+            ''|*[!0-9A-Za-z._-]*)
+              echo "::error::refusing tag '$tag': only letters, digits, dot, underscore and hyphen are allowed"
+              exit 1 ;;
+          esac
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "Publishing $tag"
 
@@ -75,6 +92,14 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up QEMU
+        # Required for the arm64 build. Without it, buildx has no emulator for a
+        # foreign architecture and the build hangs rather than failing: the first run
+        # of this workflow was cancelled at fifteen minutes with no step-level error.
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
 
       - name: Set up Buildx
         uses: docker/setup-buildx-action@v3
@@ -99,25 +124,29 @@ jobs:
             org.opencontainers.image.licenses=MIT
 
       - name: Verify the published image reports the expected version
+        env:
+          IMAGE_REF: ghcr.io/${{ github.repository }}:${{ steps.version.outputs.tag }}
+          EXPECTED: ${{ steps.version.outputs.tag }}
         run: |
           set -euo pipefail
           # Publishing without checking is how a placeholder tag survives in a
           # manifest for a week.
-          got="$(docker run --rm --entrypoint /opt/radar/radar.sh \
-            ghcr.io/${{ github.repository }}:${{ steps.version.outputs.tag }} --version | head -1)"
+          got="$(docker run --rm --entrypoint /opt/radar/radar.sh "$IMAGE_REF" --version | head -1)"
           echo "image reports: $got"
           case "$got" in
-            *"${{ steps.version.outputs.tag }}"*) echo 'version matches' ;;
-            *) echo "::error::image reports '$got', expected ${{ steps.version.outputs.tag }}"; exit 1 ;;
+            *"$EXPECTED"*) echo 'version matches' ;;
+            *) echo "::error::image reports '$got', expected $EXPECTED"; exit 1 ;;
           esac
 
       - name: Summarise
+        env:
+          IMAGE_REF: ghcr.io/${{ github.repository }}:${{ steps.version.outputs.tag }}
         run: |
           {
             echo "### Published"
             echo
             echo '```'
-            echo "ghcr.io/${{ github.repository }}:${{ steps.version.outputs.tag }}"
+            echo "$IMAGE_REF"
             echo '```'
             echo
             echo "Pin \`deploy/k8s-cronjob.yaml\` to this tag. The image is private"
