@@ -51,9 +51,9 @@ existed, but nothing reported whether it had ever been run or how long ago.
   `HULUD_MAX_IOC_AGE_DAYS`. The report header carries the same information:
   `packages: 5647 entries from packages-merged.txt, fetched 2d ago`.
 - **`iocs/packages-merged.meta`**, written by `--update`: fetch time, entry count,
-  and each feed's URL, SHA-256 and line count. Committed even though the merged
-  list is not, so a scan result is traceable to the list behind it, and a silent
-  change to an unpinned upstream feed becomes visible after the fact.
+  and each feed's URL, SHA-256 and line count. Makes a scan traceable to the list
+  behind it, and a silent change to an unpinned upstream feed visible after the
+  fact.
 - **`--verify NAME@VERSION` / `-Verify`** queries OSV for one exact version and
   exits 1 when an advisory exists. This settles the question an
   `affected-family` finding raises. OSV's bulk dump is ~218 MB so it is no use as

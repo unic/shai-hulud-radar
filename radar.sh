@@ -226,6 +226,19 @@ sev_rank() {
 skip_check() { CHECKS_SKIPPED="${CHECKS_SKIPPED}${CHECKS_SKIPPED:+, }$1"; }
 
 # ---------------------------------------------------------------------------
+# Shared helpers
+#
+# Everything used by more than one code path lives above the --version, --verify
+# and --update branches, all of which exit before the main IoC-loading section.
+# Three bugs so far came from a helper or variable defined below a branch that
+# needed it, and `set -u` turns that into a hard failure or, worse, a silently
+# wrong value.
+# ---------------------------------------------------------------------------
+
+# strip_comments FILE -> the file's meaningful lines, without comments or blanks.
+strip_comments() { sed -e 's/\r$//' "$1" 2>/dev/null | grep -v '^[[:space:]]*#' | grep -v '^[[:space:]]*$'; }
+
+# ---------------------------------------------------------------------------
 # SHA-256 helper
 # ---------------------------------------------------------------------------
 
@@ -295,7 +308,11 @@ do_update() {
 		echo "fetched_epoch|$(date -u +%s)"
 		echo "fetched_utc|$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 		echo "entries|$count"
-		echo "seed_entries|$(grep -c . "$IOC_DIR/packages.txt" 2>/dev/null || echo 0)"
+		# Count what the scanner actually loads, not raw lines: grep -c . also
+		# counts comments, which made this disagree with radar.ps1.
+		# No `|| echo 0` fallback: grep -c always prints a count, and on empty
+		# input it prints 0 and exits 1, so the fallback appended a second line.
+		echo "seed_entries|$(strip_comments "$IOC_DIR/packages.txt" | grep -c . )"
 		echo "feeds_ok|$feeds_ok"
 		echo "feeds_configured|$feeds_configured"
 		cat "$WORK/feed_meta.txt" 2>/dev/null
@@ -378,8 +395,6 @@ fi
 # ---------------------------------------------------------------------------
 # Load the IoC set
 # ---------------------------------------------------------------------------
-
-strip_comments() { sed -e 's/\r$//' "$1" 2>/dev/null | grep -v '^[[:space:]]*#' | grep -v '^[[:space:]]*$'; }
 
 PKG_LIST="$WORK/ioc_packages.txt"
 PKG_LIST_SOURCE=""

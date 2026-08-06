@@ -283,8 +283,12 @@ fi
 
 echo
 echo "== 11. IoC list freshness"
-# Seed-only: no merged list present, so the scan should say so at INFO.
-rc="$(scan "$CASES/clean-project" --no-git)"
+# Seed-only: an isolated IoC directory with no merged list. Must not use the repo
+# default — a developer who has run --update would otherwise fail this test.
+SEEDONLY="$WORK/iocs-seed"
+cp -R "$ROOT/iocs" "$SEEDONLY"
+rm -f "$SEEDONLY/packages-merged.txt" "$SEEDONLY/packages-merged.meta"
+HULUD_IOC_DIR="$SEEDONLY" bash "$RADAR" --json --no-colour --no-git "$CASES/clean-project" > "$WORK/out.json" 2>/dev/null
 assert_has ioc-freshness 'only the seed package list is in use' "seed-only list is reported at INFO"
 assert_count medium 0 "seed-only list does not raise the medium count"
 
@@ -341,6 +345,15 @@ if [ "$UPD_RC" = "0" ]; then
 		ok "the merged list contains keyv:6.0.0"
 	else
 		bad "the merged list contains keyv:6.0.0" "not present after merge"
+	fi
+	# seed_entries must count what the scanner loads, not raw lines, or it
+	# disagrees with radar.ps1 and misleads anyone auditing the provenance.
+	SEED_EXPECT="$(sed -e 's/\r$//' "$UPD/packages.txt" | grep -v '^[[:space:]]*#' | grep -v '^[[:space:]]*$' | grep -c .)"
+	SEED_GOT="$(grep '^seed_entries|' "$UPD/packages-merged.meta" 2>/dev/null | cut -d'|' -f2)"
+	if [ "${SEED_GOT:-x}" = "$SEED_EXPECT" ]; then
+		ok "provenance seed_entries excludes comments ($SEED_EXPECT)"
+	else
+		bad "provenance seed_entries excludes comments" "expected $SEED_EXPECT, got ${SEED_GOT:-none}"
 	fi
 	# A freshly written list must not trip the staleness check.
 	HULUD_IOC_DIR="$UPD" bash "$RADAR" --json --no-colour --no-git "$CASES/clean-project" > "$WORK/out.json" 2>/dev/null

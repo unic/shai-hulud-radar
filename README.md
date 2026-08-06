@@ -13,21 +13,85 @@ Two engines, one IoC database, identical output:
 
 Neither engine installs anything, and neither needs `npm`, `node`, `jq` or
 network access. Both read the filesystem only. Network access happens on
-`--update` alone, and only to the feeds in `iocs/feeds.txt`.
+`--update` and `--verify` alone: the feeds in `iocs/feeds.txt`, and OSV.
+
+---
+
+## Get it and run it
 
 ```bash
-./radar.sh                        # scan the current project
-./radar.sh --host ~/Sites         # scan every project plus this machine
-./radar.sh --host-only --json     # posture check on a running container
+git clone https://github.com/unic/shai-hulud-radar.git
+cd shai-hulud-radar
+chmod +x radar.sh
+
+./radar.sh --update               # 1. fetch the compromised package list — do this first
+./radar.sh --host ~/Sites         # 2. scan every project plus this machine
 ```
 
 ```powershell
-.\radar.ps1 C:\Sites\my-app
-.\radar.ps1 -Host -Json C:\Sites | Out-File report.json
+git clone https://github.com/unic/shai-hulud-radar.git
+cd shai-hulud-radar
+
+.\radar.ps1 -Update               # 1. fetch the compromised package list — do this first
+.\radar.ps1 -Host C:\Sites        # 2. scan every project plus this machine
 ```
 
-Exit codes: `0` clean, `1` findings at or above `--fail-on` (default `HIGH`),
-`2` usage error, `3` runtime error.
+**Run `--update` before your first scan.** Without it only the committed seed list
+is used — 42 confirmed versions out of roughly 1,381 — and version matching will
+miss almost everything. The behavioural checks work either way, and the scan tells
+you which list it used:
+
+```
+packages: 5647 entries from packages-merged.txt, fetched 0d ago    ← after --update
+packages: 42 entries from packages.txt (seed only)                 ← before
+```
+
+A seed-only or stale list is reported as a finding, so this cannot go unnoticed.
+See [Keeping the compromised package list current](#keeping-the-compromised-package-list-current)
+for scheduling and for how the list is maintained.
+
+### Everyday commands
+
+| Task | Command |
+| --- | --- |
+| Scan this project | `./radar.sh` |
+| Scan every project and the machine | `./radar.sh --host ~/Sites` |
+| Check a running container or service | `./radar.sh --host-only --json` |
+| Check installed desktop apps | `./radar.sh --host-only` |
+| Settle one dependency version | `./radar.sh --verify keyv@6.0.0` |
+| Refresh the package list | `./radar.sh --update` |
+| Gate a CI build | `./radar.sh --fail-on HIGH .` |
+| Machine-readable report | `./radar.sh --json .` or `--sarif` |
+| Scan every running container | `./deploy/scan-containers.sh` |
+| Scan Kubernetes pods | `./deploy/scan-k8s.sh -A` |
+
+### Options
+
+`radar.sh --help` prints this. `radar.ps1` takes the same options in PowerShell
+form — `-Host`, `-HostOnly`, `-FailOn`, `-MaxBundleMb` and so on — with two
+differences: `-Host` is an alias of `-HostChecks`, because `$Host` is a reserved
+PowerShell variable, and there is no `-NoColour` since the PowerShell engine never
+emits ANSI codes.
+
+| Option | Effect |
+| --- | --- |
+| `--host` | Add host and runtime checks: processes, run locks, scheduled tasks, package caches, installed application bundles, workspace-trust posture, credential exposure |
+| `--host-only` | Run only those checks |
+| `--json`, `--sarif` | Machine-readable output. SARIF uploads to GitHub code scanning and Azure DevOps |
+| `--fail-on LEVEL` | Exit 1 at `CRITICAL`, `HIGH` (default), `MEDIUM`, `INFO` or `NEVER` |
+| `--exclude SUBSTR` | Drop paths containing SUBSTR. Repeatable |
+| `--update` | Merge the package feeds, then exit. Exits 1 if no feed is reachable |
+| `--verify NAME@VER` | Ask OSV about one exact version, then exit 1 if an advisory exists |
+| `--deep-hash` | Hash every JS and JSON file, not only the likely ones. Slower, catches renamed payloads |
+| `--no-git`, `--no-cache` | Skip git history, skip package-manager caches |
+| `--quiet`, `--no-colour` | Summary only; no ANSI codes |
+| `--max-file-kb N`, `--max-bundle-mb N` | Size ceilings, default 8192 KB and 512 MB |
+| `--version` | Print the tool and IoC set versions |
+
+Exit codes: `0` clean, `1` findings at or above `--fail-on`, `2` usage error,
+`3` runtime error. Environment: `HULUD_IOC_DIR` points at an alternative IoC set,
+`HULUD_MAX_IOC_AGE_DAYS` changes the staleness threshold, `HULUD_GIT_SINCE`
+widens the git history window.
 
 ---
 
@@ -296,9 +360,13 @@ count, and each feed's SHA-256. Every scan reads it:
 | Merged list older than 7 days | MEDIUM — re-run `--update` before trusting a clean version result |
 | Fresh | nothing |
 
-Change the threshold with `HULUD_MAX_IOC_AGE_DAYS`. The `.meta` file is committed
-even though the list is not, so a scan result stays traceable to the list behind
-it.
+Change the threshold with `HULUD_MAX_IOC_AGE_DAYS`.
+
+Both the merged list and its `.meta` are git-ignored: they are local state. A
+committed `.meta` would make every fresh clone claim a refresh it never performed
+and so suppress its own staleness warning. Traceability belongs to the run that
+produced the scan — publish the `.meta` beside the report as a build artefact,
+which is what the CI templates do.
 
 ### What refreshes automatically, and what does not
 

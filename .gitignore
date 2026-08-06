@@ -1,8 +1,13 @@
-# Merged package list produced by --update. Regenerate it rather than commit it:
-# it is large, it churns daily, and a stale committed copy would be trusted.
-# packages-merged.meta is NOT ignored — it records when the list was fetched and
-# each feed's SHA-256, so a scan result stays traceable to the list behind it.
+# Merged package list produced by --update, and its provenance. Both are local
+# state, not repository content.
+#
+# The .meta file records a fetch time. Committing it would make every fresh clone
+# claim a refresh it never performed, which suppresses that clone's own staleness
+# warning — the exact failure the warning exists to prevent. Traceability belongs
+# to the machine or the CI run that produced the scan: publish the .meta as a
+# build artefact next to the report, as the CI templates do.
 iocs/packages-merged.txt
+iocs/packages-merged.meta
 
 # Reports
 radar-report.*

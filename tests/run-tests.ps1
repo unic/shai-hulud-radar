@@ -292,9 +292,17 @@ if (Get-Command bash -ErrorAction SilentlyContinue) {
 
 Write-Output ''
 Write-Output '== 11. IoC list freshness'
+# Seed-only: an isolated IoC directory with no merged list. Must not use the repo
+# default — a developer who has run -Update would otherwise fail this test.
+$seedOnly = Join-Path ([System.IO.Path]::GetTempPath()) ('iocs-seed-' + [System.Guid]::NewGuid().ToString('N'))
+Copy-Item -Recurse (Join-Path $Root 'iocs') $seedOnly
+Remove-Item -Force (Join-Path $seedOnly 'packages-merged.txt'), (Join-Path $seedOnly 'packages-merged.meta') -ErrorAction SilentlyContinue
+$env:HULUD_IOC_DIR = $seedOnly
 $r = Invoke-Scan (Join-Path $Cases 'clean-project')
 Assert-Has $r 'ioc-freshness' 'only the seed package list is in use' 'seed-only list is reported at INFO'
 Assert-Count $r 'medium' 0 'seed-only list does not raise the medium count'
+Remove-Item Env:\HULUD_IOC_DIR
+Remove-Item -Recurse -Force $seedOnly -ErrorAction SilentlyContinue
 
 $stale = Join-Path ([System.IO.Path]::GetTempPath()) ('iocs-stale-' + [System.Guid]::NewGuid().ToString('N'))
 Copy-Item -Recurse (Join-Path $Root 'iocs') $stale
