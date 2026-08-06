@@ -6,6 +6,11 @@
 #   docker run --rm -v "$PWD:/w" -w /w alpine:3.20 sh -c 'apk add -q bash git && tests/run-tests.sh'
 #
 # Exit 0 when every assertion passes.
+#
+# Assertion count vs tests/run-tests.ps1: the two suites cover the same ground,
+# assertion for assertion. The PowerShell suite reports exactly three more,
+# because the parity checks that run both engines and compare them only work in
+# the image that has both interpreters.
 
 set -uo pipefail
 

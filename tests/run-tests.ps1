@@ -8,6 +8,12 @@
 	    pwsh -File tests/run-tests.ps1
 
 	Exit 0 when every assertion passes.
+
+	Assertion count vs tests/run-tests.sh: the two suites cover the same ground,
+	assertion for assertion, except that the three parity checks at the end live
+	only here — this is the image that has both interpreters, so it is the only
+	one that can run both engines and compare them. Expect this suite to report
+	exactly three more assertions than run-tests.sh.
 #>
 
 $ErrorActionPreference = 'Continue'
@@ -35,6 +41,13 @@ function Assert-Has {
 	if ($null -eq $Report) { Bad $Desc 'report did not parse as JSON'; return }
 	$hit = $Report.findings | Where-Object { $_.check -eq $Check -and ($_.detail -like "*$Substring*" -or $_.location -like "*$Substring*") }
 	if ($hit) { Ok $Desc } else { Bad $Desc "expected check=$Check containing '$Substring'" }
+}
+
+function Assert-Count {
+	param($Report, [string]$Key, [int]$Expected, [string]$Desc)
+	if ($null -eq $Report) { Bad $Desc 'report did not parse as JSON'; return }
+	$got = $Report.counts.$Key
+	if ($got -eq $Expected) { Ok $Desc } else { Bad $Desc "expected $Expected, got $got" }
 }
 
 Write-Output '== 1. self-check: the scanner runs and reports valid JSON'
@@ -102,22 +115,18 @@ Assert-Has $r 'app-bundle' 'npm-cache' 'infected .asar: C2 domain in bundled cod
 Assert-Has $r 'malicious-file' 'math_init.js' 'app.asar.unpacked payload detected as a plain file'
 
 $r = Invoke-Scan (Join-Path $Cases 'app-bundles/clean')
-if ($r.counts.critical -eq 0 -and $r.counts.high -eq 0 -and $r.counts.medium -eq 0) {
-	Ok 'clean .asar: no critical, high or medium findings'
-} else {
-	Bad 'clean .asar: no critical, high or medium findings' "got c=$($r.counts.critical) h=$($r.counts.high) m=$($r.counts.medium)"
-}
+Assert-Count $r 'critical' 0 'clean .asar: no critical findings'
+Assert-Count $r 'high' 0 'clean .asar: no high findings'
+Assert-Count $r 'medium' 0 'clean .asar: no medium findings'
 
 Write-Output ''
 Write-Output '== 5c. real-world false positives stay quiet'
 # Both filenames exist legitimately in the npm ecosystem, which is why the
 # payload was named after them.
 $r = Invoke-Scan (Join-Path $Cases 'false-positives')
-if ($r.counts.critical -eq 0 -and $r.counts.high -eq 0 -and $r.counts.medium -eq 0) {
-	Ok 'Unicode Math_Symbol.js and motion setup.mjs: no critical, high or medium findings'
-} else {
-	Bad 'Unicode Math_Symbol.js and motion setup.mjs: no critical, high or medium findings' "got c=$($r.counts.critical) h=$($r.counts.high) m=$($r.counts.medium)"
-}
+Assert-Count $r 'critical' 0 'Unicode Math_Symbol.js and motion setup.mjs: no critical findings'
+Assert-Count $r 'high' 0 'Unicode Math_Symbol.js and motion setup.mjs: no high findings'
+Assert-Count $r 'medium' 0 'Unicode Math_Symbol.js and motion setup.mjs: no medium findings'
 if ($script:LastExit -eq 0) { Ok 'exit code 0 on the false-positive fixture' } else { Bad 'exit code 0 on the false-positive fixture' "got $($script:LastExit)" }
 if ($r.findings | Where-Object { $_.location -like '*regenerate-unicode-properties*' }) {
 	Bad 'allowlist drops the Unicode data file entirely' 'still reported'
@@ -183,6 +192,23 @@ Write-Output '== 9. host mode runs without error'
 $out = & pwsh -NoProfile -File $Radar -HostOnly -Json 2>$null
 try { $hr = ($out -join "`n") | ConvertFrom-Json } catch { $hr = $null }
 if ($null -ne $hr) { Ok '-HostOnly produces a report' } else { Bad '-HostOnly produces a report' }
+
+# A lockfile in the temp sweep must not read as a Bun binary. Mirrors the same
+# assertion in run-tests.sh: both engines carry the tightened matcher.
+$bunDir = Join-Path ([System.IO.Path]::GetTempPath()) ('buntemp-' + [System.Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $bunDir | Out-Null
+Set-Content -LiteralPath (Join-Path $bunDir 'bun.lock') -Value '{ "lockfileVersion": 1 }'
+Set-Content -LiteralPath (Join-Path $bunDir 'bun.lockb') -Value 'binary-ish'
+$env:TMPDIR = $bunDir
+$out = & pwsh -NoProfile -File $Radar -HostOnly -Json 2>$null
+Remove-Item Env:\TMPDIR
+try { $br = ($out -join "`n") | ConvertFrom-Json } catch { $br = $null }
+if ($br -and ($br.findings | Where-Object { $_.location -like '*buntemp-*' })) {
+	Bad 'bun.lock is not mistaken for the Bun binary' 'a lockfile was reported as a Bun binary'
+} else {
+	Ok 'bun.lock is not mistaken for the Bun binary'
+}
+Remove-Item -Recurse -Force $bunDir
 
 Write-Output ''
 Write-Output '== 10. SARIF output is well formed'
