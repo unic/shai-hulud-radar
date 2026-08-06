@@ -114,7 +114,7 @@ the attacker's RSA public key and publishes it to a public GitHub repository.
 
 ## What it checks
 
-Fourteen checks, each reporting `CRITICAL`, `HIGH`, `MEDIUM` or `INFO`.
+Fifteen checks, each reporting `CRITICAL`, `HIGH`, `MEDIUM` or `INFO`.
 
 | Check | Severity | What it finds |
 | --- | --- | --- |
@@ -135,6 +135,7 @@ Fourteen checks, each reporting `CRITICAL`, `HIGH`, `MEDIUM` or `INFO`.
 | `host-*` | CRITICAL–INFO | Run lock `/tmp/tmp.dpkg_*.lock`, live processes running the payload, payloads outside project trees, Bun binaries in temp, cron/systemd/launchd/Scheduled Tasks/registry Run keys, user-level IDE config, live connections to network IoCs |
 | `credential-exposure` | INFO | Which credentials on this host a preinstall script could read — the rotation list once a hit is confirmed |
 | `context` | INFO | Whether the scan ran in a container or in CI, which changes what a hit means |
+| `ioc-freshness` | MEDIUM–INFO | The compromised package list is stale or seed-only. See [Keeping the compromised package list current](#keeping-the-compromised-package-list-current) |
 
 ### Why a filename is not a verdict
 
@@ -254,22 +255,89 @@ same input. `tests/run-tests.ps1` asserts that parity on every run.
 
 ---
 
-## Keeping the IoC set current
+## Keeping the compromised package list current
 
-The 2026-08 wave reached roughly 868 packages across 1,381 versions. Publishing
-that list in full here would be stale within a day, so the shipped
-`iocs/packages.txt` holds only the versions confirmed in public reporting.
+**Short answer: `--update` fetches it, nothing schedules that for you outside CI,
+and the scanner now tells you when its list is stale.**
+
+The 2026-08 wave reached roughly 868 packages across 1,381 versions and keeps
+republishing, so a list frozen in this repository would be wrong within a day.
+Three layers handle that:
+
+| Layer | What it is | Refresh |
+| --- | --- | --- |
+| `iocs/packages.txt` | Seed list, publicly confirmed `name:version` only. Committed. | By hand, when reporting confirms a version |
+| `iocs/packages-merged.txt` | Seed plus every feed in `iocs/feeds.txt`, de-duplicated and validated. Git-ignored. | `--update` |
+| OSV | Ground truth for one exact version | `--verify NAME@VERSION`, per query |
 
 ```bash
-./radar.sh --update      # merges the feeds in iocs/feeds.txt into packages-merged.txt
+./radar.sh --update              # ~5,650 entries from the configured feed
+./radar.sh --verify keyv@6.0.0   # authoritative answer for one version
 ```
 
-**The behavioural checks do not depend on that list.** Droppers, hashes, install
-hooks, IDE persistence, workflows and content signatures all fire regardless of
-which package delivered the payload — which matters, because the worm
-republishes packages faster than any list is curated.
+The scanner prefers `packages-merged.txt` when it exists and prints which list it
+used:
 
-`iocs/` is plain text, `|`-delimited, and read by both engines:
+```
+packages: 5647 entries from packages-merged.txt, fetched 2d ago
+```
+
+### Staleness is reported, not assumed
+
+`--update` writes `iocs/packages-merged.meta` recording the fetch time, the entry
+count, and each feed's SHA-256. Every scan reads it:
+
+| State | Finding |
+| --- | --- |
+| No merged list | INFO — only the seed list is in use, run `--update` |
+| Merged list older than 7 days | MEDIUM — re-run `--update` before trusting a clean version result |
+| Fresh | nothing |
+
+Change the threshold with `HULUD_MAX_IOC_AGE_DAYS`. The `.meta` file is committed
+even though the list is not, so a scan result stays traceable to the list behind
+it.
+
+### What refreshes automatically, and what does not
+
+| Context | Refreshed? |
+| --- | --- |
+| CI via the templates in `ci/` | **Yes** — each template runs `--update` before scanning, and all three carry a daily schedule |
+| `deploy/k8s-cronjob.yaml` | **Yes** — an init container runs `--update` into a shared `emptyDir` before each scheduled scan |
+| A developer workstation | **No** — run `--update` yourself, or schedule it |
+| `deploy/scan-containers.sh`, `scan-k8s.sh` | **No** — they use whatever list the checkout holds |
+
+To schedule it on a workstation, a plain cron line is enough:
+
+```bash
+# refresh at 06:15 daily; the scanner warns anyway if this stops working
+15 6 * * * cd /path/to/shai-hulud-radar && ./radar.sh --update >/dev/null 2>&1
+```
+
+### Adding and pinning feeds
+
+Append a line to `iocs/feeds.txt`. Entries are de-duplicated and only well-formed
+`name:version` lines survive, so a feed containing prose or section headers is
+harmless.
+
+Two things worth being deliberate about:
+
+- **The default feed tracks a moving branch.** `--update` pulls whatever that
+  repository holds at the time. Replace `refs/heads/main` with a commit SHA to
+  pin it. Either way the feed's SHA-256 lands in `.meta`, so a silent change is
+  visible after the fact.
+- **A feed is a trust relationship.** Whoever controls it influences your scan
+  results, and an *omission* is undetectable — which is the argument for treating
+  the behavioural checks, not the list, as the primary detection. Verified on
+  2026-08-06: the default feed covers this wave, `keyv:6.0.0` included.
+
+OSV is deliberately not a feed. Its bulk dump is ~218 MB and needs unzipping,
+which is wrong for a routine refresh; its per-package query is exactly right for
+settling one `affected-family` finding, which is what `--verify` does.
+
+### The rest of the IoC set
+
+`iocs/` is plain text, `|`-delimited, read by both engines. Add an IoC by adding
+a line; no code change.
 
 | File | Holds |
 | --- | --- |
@@ -277,16 +345,17 @@ republishes packages faster than any list is curated.
 | `packages-families.txt` | Affected scopes and names — MEDIUM or INFO |
 | `go-modules.txt` | Compromised Go modules |
 | `hashes.txt` | SHA-256 of known artefacts |
-| `files.txt` | Malicious filenames and path suffixes |
+| `files.txt` | Malicious filenames and path suffixes, including the `SUSPECT` tier |
 | `strings.txt` | Content signatures |
 | `network.txt` | Domains and IPs, also usable as a firewall blocklist |
 | `allowlist.txt` | Known-legitimate paths that collide with an artefact name |
 | `feeds.txt` | Upstream lists merged by `--update` |
 | `manifest.txt` | IoC set version and sources |
 
-Add an IoC by adding a line. No code change, and both engines pick it up.
-
----
+**None of the behavioural checks depend on the package list.** Droppers, hashes,
+install hooks, the cross-linked IDE config, workflows and content signatures all
+fire regardless of which package delivered the payload — which matters, because
+the worm republishes faster than any list is curated.
 
 ## Suppressing known-benign trees
 
@@ -368,10 +437,11 @@ Verified on:
 
 | Platform | Suite | Result |
 | --- | --- | --- |
-| bash 5.2 on Alpine, BusyBox userland | `run-tests.sh` | 55/55 |
-| bash 5.x on Debian 12, GNU coreutils | `run-tests.sh` | 55/55 |
-| bash 3.2, the macOS system version | `run-tests.sh` | 55/55 |
-| PowerShell 7.4 on Ubuntu 22.04 arm64 | `run-tests.ps1` | 53/53, including engine parity |
+| bash 5.2 on Alpine, BusyBox userland | `run-tests.sh` | 63/63 |
+| bash 5.x on Debian 12, GNU coreutils | `run-tests.sh` | 60/60 — no curl, so the OSV assertions skip |
+| bash 3.2, the macOS system version | `run-tests.sh` | 63/63 |
+| PowerShell 7.4 on Ubuntu 22.04 arm64 | `run-tests.ps1` | 66/66, including engine parity |
+| bash 5.2 with `--network none` | `run-tests.sh` | 60/60 — the three OSV assertions skip cleanly |
 
 Fixtures live in `test-cases/`. They are inert samples: no real payload, no real
 obfuscated code, no network calls. The malicious hashes in `iocs/hashes.txt` are
@@ -394,8 +464,10 @@ fixture's own hash into a temporary IoC set instead.
 
 Stated plainly, because a security tool that oversells itself is worse than none.
 
-- **The package list is incomplete by construction.** ~868 packages were hit;
-  the shipped list holds the confirmed subset. Run `--update`.
+- **The package list is incomplete by construction.** ~868 packages were hit; the
+  committed seed holds the confirmed subset. `--update` closes most of the gap and
+  the scanner reports when its list is stale, but a version published since the
+  last refresh will not match. `--verify` settles individual cases.
 - **Detection is artefact-based.** A repacked payload with new filenames and a
   new hash evades `malicious-file` and `hash-match`.
 - **A `SUSPECT` name with no campaign indicators is reported at INFO.** A payload

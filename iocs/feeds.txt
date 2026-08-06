@@ -2,4 +2,33 @@
 # Fields: url|format
 # format=colon  ->  one "name:version" per line (Cobenian layout)
 # format=at     ->  one "name@version" per line
+#
+# ADDING A FEED
+#   Append a line. Both engines pick it up, entries are de-duplicated, and only
+#   well-formed name:version lines survive the merge, so a feed carrying prose or
+#   section headers is harmless.
+#
+# PINNING A FEED
+#   The URL below tracks a moving branch, which means `--update` pulls whatever
+#   that repository holds at the time. For a locked-down environment, replace
+#   `refs/heads/main` with a commit SHA so the list is reproducible and a change
+#   requires a deliberate edit:
+#     https://raw.githubusercontent.com/Cobenian/shai-hulud-detect/<COMMIT_SHA>/compromised-packages.txt|colon
+#   `--update` records each feed's SHA-256 in packages-merged.meta either way, so
+#   a silent change to an unpinned feed is at least visible after the fact.
+#
+# TRUST
+#   Every feed here is code you execute decisions on. Fetching an unpinned list
+#   from a third party gives that party influence over your scan results — it can
+#   add false positives, and omission is undetectable. Verified as of
+#   2026-08-06: the feed below covers the 2026-08 wave, including keyv:6.0.0,
+#   flat-cache:6.1.24, file-entry-cache:11.1.6, cacheable:2.5.1,
+#   cache-manager:7.2.10 and ecto:5.0.1.
+#
+# VERIFYING ONE PACKAGE
+#   For an authoritative answer on a single version, skip the feeds:
+#     ./radar.sh --verify keyv@6.0.0
+#   That queries OSV directly. OSV's bulk dump is ~218 MB, which is why it is not
+#   a feed here, but its per-package query is the ground truth.
+
 https://raw.githubusercontent.com/Cobenian/shai-hulud-detect/refs/heads/main/compromised-packages.txt|colon

@@ -22,7 +22,7 @@
 
 set -uo pipefail
 
-VERSION="1.3.0"
+VERSION="1.4.0"
 
 # ---------------------------------------------------------------------------
 # Locate self and the IoC set
@@ -110,6 +110,12 @@ OPTIONS
   --no-colour         Disable ANSI colour.
   --update            Merge the upstream package feeds from iocs/feeds.txt into
                       iocs/packages-merged.txt, then exit. Needs curl or wget.
+                      Also writes iocs/packages-merged.meta recording the fetch
+                      time and each feed's SHA-256, so a scan is traceable to the
+                      list that produced it.
+  --verify NAME@VER   Ask OSV whether one exact version is malicious, then exit.
+                      Use it to settle an "affected-family" finding. Exits 1 when
+                      OSV has an advisory. Needs curl or wget.
   --version           Print the version and the IoC set version.
   -h, --help          Print this help.
 
@@ -118,6 +124,8 @@ EXAMPLES
   ./radar.sh --host ~/Sites              # scan every project plus this machine
   ./radar.sh --host-only --json          # posture check on a running container
   ./radar.sh --fail-on MEDIUM /src       # strict CI gate
+  ./radar.sh --update                    # refresh the compromised package list
+  ./radar.sh --verify keyv@6.0.0         # settle one version against OSV
 
 EXIT CODES
   0 clean    1 findings at or above --fail-on    2 usage    3 runtime error
@@ -140,6 +148,10 @@ while [ $# -gt 0 ]; do
 		--quiet) QUIET=1 ;;
 		--no-colour|--no-color) NO_COLOUR=1 ;;
 		--update) DO_UPDATE=1 ;;
+		--verify)
+			shift
+			[ -n "${1:-}" ] || { echo "ERROR: --verify needs NAME@VERSION" >&2; exit 2; }
+			DO_VERIFY="$1" ;;
 		--exclude)
 			shift
 			[ -n "${1:-}" ] || { echo "ERROR: --exclude needs a substring" >&2; exit 2; }
@@ -241,6 +253,7 @@ do_update() {
 	else echo "ERROR: --update needs curl or wget" >&2; exit 3; fi
 
 	tmp="$WORK/merged.txt"
+	: > "$WORK/feed_meta.txt"
 	grep -v '^[[:space:]]*#' "$IOC_DIR/packages.txt" 2>/dev/null | grep -v '^[[:space:]]*$' > "$tmp"
 
 	while IFS='|' read -r url fmt; do
@@ -248,8 +261,12 @@ do_update() {
 		note "fetching $url"
 		if ! $fetch "$url" > "$WORK/feed.raw" 2>/dev/null; then
 			warn "feed unreachable: $url"
+			printf 'feed_unreachable|%s\n' "$url" >> "$WORK/feed_meta.txt"
 			continue
 		fi
+		printf 'feed|%s|sha256=%s|lines=%s\n' "$url" \
+			"$(sha256_of "$WORK/feed.raw" 2>/dev/null || echo unknown)" \
+			"$(wc -l < "$WORK/feed.raw" | tr -d ' ')" >> "$WORK/feed_meta.txt"
 		case "$fmt" in
 			at) sed -e 's/#.*$//' -e 's/\r$//' "$WORK/feed.raw" | grep -E '@[0-9]' | sed -E 's/^[[:space:]]*//; s/[[:space:]]*$//; s/@([^@]*)$/:\1/' >> "$tmp" ;;
 			*)  sed -e 's/#.*$//' -e 's/\r$//' "$WORK/feed.raw" | grep -E ':[0-9]' | sed -E 's/^[[:space:]]*//; s/[[:space:]]*$//' >> "$tmp" ;;
@@ -260,9 +277,81 @@ do_update() {
 	# and prose that would otherwise land in the list as dead entries.
 	sort -u "$tmp" | grep -E '^(@[a-zA-Z0-9._-]+/)?[a-zA-Z0-9._-]+:[0-9][a-zA-Z0-9.+-]*$' > "$out"
 	count="$(wc -l < "$out" | tr -d ' ')"
+
+	# Provenance, so a scan result can be traced to the list that produced it and
+	# a stale list announces itself. Committed alongside the IoC set even though
+	# the merged list itself is not.
+	{
+		echo "# Provenance for packages-merged.txt. Written by radar.sh --update."
+		echo "# Fields: key|value"
+		echo "fetched_epoch|$(date -u +%s)"
+		echo "fetched_utc|$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+		echo "entries|$count"
+		echo "seed_entries|$(grep -c . "$IOC_DIR/packages.txt" 2>/dev/null || echo 0)"
+		cat "$WORK/feed_meta.txt" 2>/dev/null
+	} > "$META_FILE"
+
 	echo "merged package list written: $out ($count entries)"
+	echo "provenance written: $META_FILE"
 	echo "the scanner picks packages-merged.txt up automatically on the next run"
 }
+
+# Point verification against OSV. The bulk OSV dump is 218 MB, so it is no use
+# for a routine refresh, but a single query answers precisely the question an
+# "affected-family" finding raises: is this exact resolved version malicious?
+do_verify() {
+	local spec="$1" name version fetch body
+	case "$spec" in
+		*@*) ;;
+		*) echo "ERROR: --verify takes NAME@VERSION, for example keyv@6.0.0" >&2; exit 2 ;;
+	esac
+	# Split on the last @ so scoped names survive.
+	name="${spec%@*}"
+	version="${spec##*@}"
+
+	if command -v curl >/dev/null 2>&1; then
+		body="$(curl -fsS -m 30 -X POST -H 'Content-Type: application/json' \
+			-d "{\"package\":{\"name\":\"$name\",\"ecosystem\":\"npm\"},\"version\":\"$version\"}" \
+			https://api.osv.dev/v1/query 2>/dev/null)"
+	elif command -v wget >/dev/null 2>&1; then
+		body="$(wget -qO- --timeout=30 --header='Content-Type: application/json' \
+			--post-data="{\"package\":{\"name\":\"$name\",\"ecosystem\":\"npm\"},\"version\":\"$version\"}" \
+			https://api.osv.dev/v1/query 2>/dev/null)"
+	else
+		echo "ERROR: --verify needs curl or wget" >&2; exit 3
+	fi
+
+	if [ -z "$body" ]; then
+		echo "OSV query failed for ${name}@${version} — treat the result as unknown, not clean" >&2
+		exit 3
+	fi
+
+	printf '%s\n' "package: ${name}@${version}"
+	printf '%s\n' "source:  https://api.osv.dev/v1/query (OSV, authoritative)"
+	if printf '%s' "$body" | grep -q '"vulns"'; then
+		printf '%s\n' "advisories:"
+		printf '%s' "$body" | grep -o '"id":"[^"]*"' | cut -d'"' -f4 | sort -u | while IFS= read -r id; do
+			case "$id" in
+				MAL-*) printf '  %s  MALICIOUS PACKAGE\n' "$id" ;;
+				*) printf '  %s\n' "$id" ;;
+			esac
+		done
+		if printf '%s' "$body" | grep -q '"id":"MAL-'; then
+			printf '%s\n' "verdict: MALICIOUS — remove this version, revoke every credential the install could reach"
+			return 1
+		fi
+		printf '%s\n' "verdict: vulnerable but not flagged as malware"
+		return 1
+	fi
+	printf '%s\n' "verdict: no OSV advisory for this exact version"
+	printf '%s\n' "note: absence of an advisory is not proof of safety, only that OSV has nothing yet"
+	return 0
+}
+
+if [ -n "${DO_VERIFY:-}" ]; then
+	do_verify "$DO_VERIFY"
+	exit $?
+fi
 
 if [ "$DO_UPDATE" = 1 ]; then
 	do_update
@@ -275,11 +364,27 @@ fi
 
 strip_comments() { sed -e 's/\r$//' "$1" 2>/dev/null | grep -v '^[[:space:]]*#' | grep -v '^[[:space:]]*$'; }
 
+META_FILE="$IOC_DIR/packages-merged.meta"
+MAX_IOC_AGE_DAYS="${HULUD_MAX_IOC_AGE_DAYS:-7}"
 PKG_LIST="$WORK/ioc_packages.txt"
+PKG_LIST_SOURCE=""
+PKG_LIST_AGE_DAYS=""
+
 if [ -f "$IOC_DIR/packages-merged.txt" ]; then
 	strip_comments "$IOC_DIR/packages-merged.txt" | sort -u > "$PKG_LIST"
+	PKG_LIST_SOURCE="packages-merged.txt"
+	# The merged list ages: the campaign keeps republishing, so a list fetched a
+	# fortnight ago under-reports silently. Make that visible.
+	fetched="$(grep '^fetched_epoch|' "$META_FILE" 2>/dev/null | cut -d'|' -f2)"
+	if [ -n "${fetched:-}" ]; then
+		now="$(date -u +%s 2>/dev/null || echo 0)"
+		if [ "$now" -gt 0 ] && [ "$fetched" -gt 0 ]; then
+			PKG_LIST_AGE_DAYS=$(( (now - fetched) / 86400 ))
+		fi
+	fi
 else
 	strip_comments "$IOC_DIR/packages.txt" | sort -u > "$PKG_LIST"
+	PKG_LIST_SOURCE="packages.txt (seed only)"
 fi
 GO_LIST="$WORK/ioc_gomods.txt";      strip_comments "$IOC_DIR/go-modules.txt" | sort -u > "$GO_LIST"
 HASH_LIST="$WORK/ioc_hashes.txt";    strip_comments "$IOC_DIR/hashes.txt" > "$HASH_LIST"
@@ -928,6 +1033,16 @@ provenance_of() {
 
 check_packages() {
 	note "matching dependency versions against the compromised list"
+
+	# Freshness of the list is part of the result, not a footnote.
+	if [ "$PKG_LIST_SOURCE" = "packages.txt (seed only)" ]; then
+		add_finding "INFO" "ioc-freshness" "$IOC_DIR/packages.txt" \
+			"only the seed package list is in use ($(wc -l < "$PKG_LIST" | tr -d ' ') entries, publicly confirmed versions only) — run 'radar.sh --update' to merge the community feeds; behavioural checks are unaffected"
+	elif [ -n "$PKG_LIST_AGE_DAYS" ] && [ "$PKG_LIST_AGE_DAYS" -gt "$MAX_IOC_AGE_DAYS" ]; then
+		add_finding "MEDIUM" "ioc-freshness" "$META_FILE" \
+			"the merged package list was fetched ${PKG_LIST_AGE_DAYS} days ago, over the ${MAX_IOC_AGE_DAYS}-day threshold — the campaign republishes continuously, so re-run 'radar.sh --update' before trusting a clean version result"
+	fi
+
 	CHECKS_RUN=$((CHECKS_RUN + 1))
 	collect_installed
 	local entry name pattern severity label
@@ -1190,6 +1305,7 @@ report_text() {
 	echo
 	printf '%s\n' "${C_BLD}Shai-Hulud Radar ${VERSION}${C_OFF}  —  scanned: ${TARGETS[*]}"
 	printf '%s\n' "IoC set: $(grep '^ioc_set_version|' "$IOC_DIR/manifest.txt" 2>/dev/null | cut -d'|' -f2)  |  checks run: ${CHECKS_RUN}${CHECKS_SKIPPED:+  |  skipped: $CHECKS_SKIPPED}"
+	printf '%s\n' "packages: $(wc -l < "$PKG_LIST" | tr -d ' ') entries from ${PKG_LIST_SOURCE}${PKG_LIST_AGE_DAYS:+, fetched ${PKG_LIST_AGE_DAYS}d ago}"
 	echo
 
 	if [ "$QUIET" = 0 ] && [ "$total" -gt 0 ]; then

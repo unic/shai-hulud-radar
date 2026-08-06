@@ -70,13 +70,14 @@ param(
 	[int]$MaxFileKb = 8192,
 	[int]$MaxBundleMb = 512,
 	[switch]$Update,
+	[string]$Verify,
 	[switch]$Version
 )
 
 $ErrorActionPreference = 'Continue'
 $ProgressPreference = 'SilentlyContinue'
 
-$RadarVersion = '1.3.0'
+$RadarVersion = '1.4.0'
 $SelfDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $IocDir = if ($env:HULUD_IOC_DIR) { $env:HULUD_IOC_DIR } else { Join-Path $SelfDir 'iocs' }
 $GitSince = if ($env:HULUD_GIT_SINCE) { $env:HULUD_GIT_SINCE } else { '2026-07-01' }
@@ -147,8 +148,49 @@ if ($Version) {
 # -Update
 # ---------------------------------------------------------------------------
 
+# Point verification against OSV. The bulk OSV dump is 218 MB, so it is no use for
+# a routine refresh, but a single query answers precisely the question an
+# "affected-family" finding raises: is this exact resolved version malicious?
+if ($Verify) {
+	if ($Verify -notmatch '@') {
+		Write-Error 'the -Verify value must be NAME@VERSION, for example keyv@6.0.0'
+		exit 2
+	}
+	$at = $Verify.LastIndexOf('@')
+	$pkgName = $Verify.Substring(0, $at)
+	$pkgVersion = $Verify.Substring($at + 1)
+	$payload = @{ package = @{ name = $pkgName; ecosystem = 'npm' }; version = $pkgVersion } | ConvertTo-Json -Compress
+	try {
+		$res = Invoke-RestMethod -Uri 'https://api.osv.dev/v1/query' -Method Post `
+			-ContentType 'application/json' -Body $payload -TimeoutSec 30 -ErrorAction Stop
+	} catch {
+		Write-Error "OSV query failed for $pkgName@$pkgVersion — treat the result as unknown, not clean"
+		exit 3
+	}
+	Write-Output "package: $pkgName@$pkgVersion"
+	Write-Output 'source:  https://api.osv.dev/v1/query (OSV, authoritative)'
+	$ids = @()
+	if ($res.vulns) { $ids = @($res.vulns | ForEach-Object { $_.id } | Sort-Object -Unique) }
+	if ($ids.Count -gt 0) {
+		Write-Output 'advisories:'
+		foreach ($id in $ids) {
+			if ($id -like 'MAL-*') { Write-Output "  $id  MALICIOUS PACKAGE" } else { Write-Output "  $id" }
+		}
+		if ($ids | Where-Object { $_ -like 'MAL-*' }) {
+			Write-Output 'verdict: MALICIOUS — remove this version, revoke every credential the install could reach'
+		} else {
+			Write-Output 'verdict: vulnerable but not flagged as malware'
+		}
+		exit 1
+	}
+	Write-Output 'verdict: no OSV advisory for this exact version'
+	Write-Output 'note: absence of an advisory is not proof of safety, only that OSV has nothing yet'
+	exit 0
+}
+
 if ($Update) {
 	$merged = New-Object System.Collections.Generic.HashSet[string]
+	$feedMeta = New-Object System.Collections.ArrayList
 	foreach ($l in (Read-IocLines (Join-Path $IocDir 'packages.txt'))) { $null = $merged.Add($l.Trim()) }
 	foreach ($feed in (Read-IocLines (Join-Path $IocDir 'feeds.txt'))) {
 		$parts = $feed -split '\|'
@@ -159,8 +201,13 @@ if ($Update) {
 			$body = (Invoke-WebRequest -Uri $url -UseBasicParsing -ErrorAction Stop).Content
 		} catch {
 			Write-Warning "feed unreachable: $url"
+			$null = $feedMeta.Add("feed_unreachable|$url")
 			continue
 		}
+		$sha = [BitConverter]::ToString(
+			[System.Security.Cryptography.SHA256]::Create().ComputeHash(
+				[System.Text.Encoding]::UTF8.GetBytes($body))).Replace('-', '').ToLower()
+		$null = $feedMeta.Add("feed|$url|sha256=$sha|lines=$(($body -split "`r?`n").Count)")
 		foreach ($l in ($body -split "`r?`n")) {
 			$l = ($l -replace '#.*$', '').Trim()
 			if (-not $l) { continue }
@@ -172,17 +219,49 @@ if ($Update) {
 		}
 	}
 	$out = Join-Path $IocDir 'packages-merged.txt'
+	$metaOut = Join-Path $IocDir 'packages-merged.meta'
 	# Keep only well-formed name:version lines; feed files carry section headers
 	# and prose that would otherwise land in the list as dead entries.
 	$clean = $merged | Where-Object { $_ -match '^(@[a-zA-Z0-9._-]+/)?[a-zA-Z0-9._-]+:[0-9][a-zA-Z0-9.+-]*$' } | Sort-Object
 	$clean | Set-Content -LiteralPath $out -Encoding UTF8
 	$merged = $clean
+	# Provenance, so a scan result can be traced to the list that produced it and
+	# a stale list announces itself.
+	$meta = @(
+		'# Provenance for packages-merged.txt. Written by radar.ps1 -Update.',
+		'# Fields: key|value',
+		"fetched_epoch|$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())",
+		"fetched_utc|$([DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ'))",
+		"entries|$($clean.Count)",
+		"seed_entries|$((Read-IocLines (Join-Path $IocDir 'packages.txt')).Count)"
+	) + $feedMeta
+	$meta | Set-Content -LiteralPath $metaOut -Encoding UTF8
+
 	Write-Output "merged package list written: $out ($($merged.Count) entries)"
+	Write-Output "provenance written: $metaOut"
 	exit 0
 }
 
+$MetaFile = Join-Path $IocDir 'packages-merged.meta'
+$MaxIocAgeDays = if ($env:HULUD_MAX_IOC_AGE_DAYS) { [int]$env:HULUD_MAX_IOC_AGE_DAYS } else { 7 }
+$PackageListSource = 'packages-merged.txt'
+$PackageListAgeDays = $null
+
 $PackageListFile = Join-Path $IocDir 'packages-merged.txt'
-if (-not (Test-Path -LiteralPath $PackageListFile)) { $PackageListFile = Join-Path $IocDir 'packages.txt' }
+if (-not (Test-Path -LiteralPath $PackageListFile)) {
+	$PackageListFile = Join-Path $IocDir 'packages.txt'
+	$PackageListSource = 'packages.txt (seed only)'
+} elseif (Test-Path -LiteralPath $MetaFile) {
+	# The merged list ages: the campaign keeps republishing, so a list fetched a
+	# fortnight ago under-reports silently. Make that visible.
+	$fetchedLine = (Read-IocLines $MetaFile) | Where-Object { $_ -like 'fetched_epoch|*' } | Select-Object -First 1
+	if ($fetchedLine) {
+		$fetched = 0
+		if ([long]::TryParse(($fetchedLine -split '\|')[1], [ref]$fetched) -and $fetched -gt 0) {
+			$PackageListAgeDays = [int](([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - $fetched) / 86400)
+		}
+	}
+}
 
 $IocPackages = New-Object System.Collections.Generic.HashSet[string]
 foreach ($l in (Read-IocLines $PackageListFile)) { $null = $IocPackages.Add($l.Trim()) }
@@ -858,6 +937,15 @@ function Test-Packages {
 	Write-Note 'matching dependency versions against the compromised list'
 	$script:ChecksRun++
 
+	# Freshness of the list is part of the result, not a footnote.
+	if ($PackageListSource -eq 'packages.txt (seed only)') {
+		Add-Finding 'INFO' 'ioc-freshness' (Get-NormalisedPath $PackageListFile) `
+			"only the seed package list is in use ($($IocPackages.Count) entries, publicly confirmed versions only) — run 'radar.ps1 -Update' to merge the community feeds; behavioural checks are unaffected"
+	} elseif ($null -ne $PackageListAgeDays -and $PackageListAgeDays -gt $MaxIocAgeDays) {
+		Add-Finding 'MEDIUM' 'ioc-freshness' (Get-NormalisedPath $MetaFile) `
+			"the merged package list was fetched $PackageListAgeDays days ago, over the $MaxIocAgeDays-day threshold — the campaign republishes continuously, so re-run 'radar.ps1 -Update' before trusting a clean version result"
+	}
+
 	# name:version -> list of files it came from
 	$provenance = @{}
 	function Register([string]$Entry, [string]$File) {
@@ -1235,6 +1323,8 @@ function Write-TextReport {
 	Write-Output "Shai-Hulud Radar $RadarVersion  —  scanned: $($Path -join ', ')"
 	$skipTxt = if ($script:Skipped.Count -gt 0) { "  |  skipped: $($script:Skipped -join ', ')" } else { '' }
 	Write-Output "IoC set: $IocSetVersion  |  checks run: $($script:ChecksRun)$skipTxt"
+	$ageTxt = if ($null -ne $PackageListAgeDays) { ", fetched $($PackageListAgeDays)d ago" } else { '' }
+	Write-Output "packages: $($IocPackages.Count) entries from $PackageListSource$ageTxt"
 	Write-Output ''
 
 	if (-not $Quiet) {

@@ -30,6 +30,23 @@ spec:
         spec:
           restartPolicy: Never
           automountServiceAccountToken: false
+          # Refresh the compromised package list before each scan. The campaign
+          # republishes continuously, so a scan against a week-old list
+          # under-reports. Without this the scanner still runs and reports its
+          # own staleness, but the list is only as fresh as the image.
+          initContainers:
+            - name: refresh-iocs
+              image: ghcr.io/unic/shai-hulud-radar:latest
+              command: ["/opt/radar/radar.sh", "--update"]
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop: ["ALL"]
+              volumeMounts:
+                - name: iocs
+                  mountPath: /opt/radar/iocs
+                - name: tmp
+                  mountPath: /tmp
           securityContext:
             runAsNonRoot: true
             runAsUser: 65532
@@ -57,9 +74,17 @@ spec:
                 - name: workspace
                   mountPath: /scan
                   readOnly: true
+                - name: iocs
+                  mountPath: /opt/radar/iocs
                 - name: tmp
                   mountPath: /tmp
           volumes:
+            # Shared between the init container and the scanner so the refreshed
+            # list survives the hand-off. emptyDir, not a PVC: the list should be
+            # re-fetched every run, never cached across runs.
+            - name: iocs
+              emptyDir:
+                sizeLimit: 64Mi
             - name: workspace
               persistentVolumeClaim:
                 claimName: app-workspace

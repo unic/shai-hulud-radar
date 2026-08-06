@@ -1,4 +1,7 @@
-# Merged package list produced by --update; regenerate it rather than commit it.
+# Merged package list produced by --update. Regenerate it rather than commit it:
+# it is large, it churns daily, and a stale committed copy would be trusted.
+# packages-merged.meta is NOT ignored — it records when the list was fetched and
+# each feed's SHA-256, so a scan result stays traceable to the list behind it.
 iocs/packages-merged.txt
 
 # Reports

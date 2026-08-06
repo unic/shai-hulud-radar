@@ -4,6 +4,53 @@ All notable changes to Shai-Hulud Radar are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] - 2026-08-06
+
+The compromised package list was the weakest part of the system: `--update`
+existed, but nothing reported whether it had ever been run or how long ago.
+
+### Added
+
+- **`ioc-freshness` check.** Every scan now reports the list it used and how old
+  it is. No merged list at all is INFO; a merged list older than 7 days is
+  MEDIUM, on the grounds that the campaign republishes continuously and a clean
+  version result from a stale list is misleading. Configurable with
+  `HULUD_MAX_IOC_AGE_DAYS`. The report header carries the same information:
+  `packages: 5647 entries from packages-merged.txt, fetched 2d ago`.
+- **`iocs/packages-merged.meta`**, written by `--update`: fetch time, entry count,
+  and each feed's URL, SHA-256 and line count. Committed even though the merged
+  list is not, so a scan result is traceable to the list behind it, and a silent
+  change to an unpinned upstream feed becomes visible after the fact.
+- **`--verify NAME@VERSION` / `-Verify`** queries OSV for one exact version and
+  exits 1 when an advisory exists. This settles the question an
+  `affected-family` finding raises. OSV's bulk dump is ~218 MB so it is no use as
+  a feed, but its per-package query is ground truth — `keyv@6.0.0` returns
+  `MAL-2026-11524`, "Malicious code in keyv (npm)".
+- The `deploy/k8s-cronjob.yaml` gained an init container that runs `--update`
+  into a shared `emptyDir` before each scheduled scan, so the cluster-side scan
+  is no longer limited to the list baked into the image.
+- `iocs/feeds.txt` now documents how to add a feed, how to pin one to a commit
+  SHA for a locked-down environment, and why a feed is a trust relationship: an
+  added false positive is visible, an omission is not.
+
+### Verified
+
+- The configured feed does cover the 2026-08 wave — 6,309 lines, "Last updated:
+  August 2026", carrying `keyv:6.0.0`, `flat-cache:6.1.24`,
+  `file-entry-cache:11.1.6`, `cacheable:2.5.1`, `cache-manager:7.2.10` and
+  `ecto:5.0.1`. Earlier documentation understated this.
+- The suites pass with `--network none`: the three OSV assertions skip cleanly
+  rather than fail, and `--verify` exits 3 with "treat the result as unknown, not
+  clean" rather than reporting a false all-clear.
+
+### Fixed
+
+- The `.hulud-radar-ignore` assertion in `run-tests.sh` matched
+  `"findings": [` at end of line, which stays true when findings follow, so it
+  passed regardless. Both suites now assert on finding *locations*. This surfaced
+  a design point worth stating: `ioc-freshness` describes the IoC set rather than
+  a scanned path, so no path-based marker can or should suppress it.
+
 ## [1.3.0] - 2026-08-06
 
 Detail from a Unic internal IT advisory turned an inference into a confirmed

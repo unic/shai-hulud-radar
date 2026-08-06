@@ -201,10 +201,16 @@ echo
 echo "== 7b. .hulud-radar-ignore suppresses a directory"
 printf 'inert fixtures\n' > "$COPY/.hulud-radar-ignore"
 bash "$RADAR" --json --no-colour --no-git "$COPY" > "$WORK/out.json" 2>/dev/null
-if grep -q '"findings": \[$' "$WORK/out.json" && ! grep -q 'infected-2026-08' "$WORK/out.json"; then
+# Assert on locations, not on the total: findings that describe the IoC set
+# itself (ioc-freshness) have no path under the scanned tree, so a marker
+# cannot and should not suppress them.
+# Only finding lines count; the envelope's "targets" field naturally names the
+# scanned path.
+LEAKED="$(awk -v c="$COPY" 'index($0, "\"location\":") > 0 && index($0, c) > 0' "$WORK/out.json" | wc -l | tr -d ' ')"
+if [ "$LEAKED" = "0" ]; then
 	ok ".hulud-radar-ignore suppresses every finding below it"
 else
-	bad ".hulud-radar-ignore suppresses every finding below it" "$(grep -c 'infected-2026-08' "$WORK/out.json") paths still reported"
+	bad ".hulud-radar-ignore suppresses every finding below it" "$LEAKED finding(s) still reference the ignored tree"
 fi
 
 echo
@@ -238,6 +244,59 @@ if grep -q '"version": "2.1.0"' "$WORK/out.sarif" && grep -q '"ruleId"' "$WORK/o
 	ok "SARIF 2.1.0 emitted with results"
 else
 	bad "SARIF 2.1.0 emitted with results"
+fi
+
+echo
+echo "== 11. IoC list freshness"
+# Seed-only: no merged list present, so the scan should say so at INFO.
+rc="$(scan "$CASES/clean-project" --no-git)"
+assert_has ioc-freshness 'only the seed package list is in use' "seed-only list is reported at INFO"
+assert_count medium 0 "seed-only list does not raise the medium count"
+
+# A merged list older than the threshold must raise MEDIUM.
+STALE="$WORK/iocs-stale"
+cp -R "$ROOT/iocs" "$STALE"
+cp "$STALE/packages.txt" "$STALE/packages-merged.txt"
+OLD_EPOCH=$(( $(date -u +%s) - 40 * 86400 ))
+printf 'fetched_epoch|%s\nentries|45\n' "$OLD_EPOCH" > "$STALE/packages-merged.meta"
+HULUD_IOC_DIR="$STALE" bash "$RADAR" --json --no-colour --no-git "$CASES/clean-project" > "$WORK/out.json" 2>/dev/null
+assert_has ioc-freshness 'over the 7-day threshold' "a list fetched 40 days ago is reported at MEDIUM"
+
+# A freshly fetched list must stay quiet.
+printf 'fetched_epoch|%s\nentries|45\n' "$(date -u +%s)" > "$STALE/packages-merged.meta"
+HULUD_IOC_DIR="$STALE" bash "$RADAR" --json --no-colour --no-git "$CASES/clean-project" > "$WORK/out.json" 2>/dev/null
+if grep -q 'ioc-freshness' "$WORK/out.json"; then
+	bad "a freshly fetched list produces no freshness finding" "still reported"
+else
+	ok "a freshly fetched list produces no freshness finding"
+fi
+
+# The threshold is configurable.
+printf 'fetched_epoch|%s\nentries|45\n' "$(( $(date -u +%s) - 3 * 86400 ))" > "$STALE/packages-merged.meta"
+HULUD_IOC_DIR="$STALE" HULUD_MAX_IOC_AGE_DAYS=1 bash "$RADAR" --json --no-colour --no-git "$CASES/clean-project" > "$WORK/out.json" 2>/dev/null
+assert_has ioc-freshness 'over the 1-day threshold' "HULUD_MAX_IOC_AGE_DAYS overrides the threshold"
+
+echo
+echo "== 12. --verify against OSV (needs network)"
+if bash "$RADAR" --verify keyv@6.0.0 > "$WORK/verify.txt" 2>/dev/null; then
+	VRC=0
+else
+	VRC=$?
+fi
+if [ "$VRC" = "3" ] || ! grep -q 'source:' "$WORK/verify.txt" 2>/dev/null; then
+	echo "  SKIP  --verify (OSV unreachable)"
+else
+	if grep -q 'MAL-2026-11524' "$WORK/verify.txt" && grep -q 'verdict: MALICIOUS' "$WORK/verify.txt"; then
+		ok "--verify reports keyv@6.0.0 as malicious from OSV"
+	else
+		bad "--verify reports keyv@6.0.0 as malicious from OSV" "$(head -4 "$WORK/verify.txt")"
+	fi
+	if [ "$VRC" = "1" ]; then ok "--verify exits 1 on a malicious version"; else bad "--verify exits 1 on a malicious version" "got $VRC"; fi
+	if bash "$RADAR" --verify keyv@5.3.1 > "$WORK/verify2.txt" 2>/dev/null; then
+		ok "--verify exits 0 on a version OSV has nothing for"
+	else
+		bad "--verify exits 0 on a version OSV has nothing for" "$(head -3 "$WORK/verify2.txt")"
+	fi
 fi
 
 echo

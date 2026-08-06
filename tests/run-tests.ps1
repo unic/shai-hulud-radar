@@ -173,10 +173,15 @@ Write-Output ''
 Write-Output '== 7b. .hulud-radar-ignore suppresses a directory'
 Set-Content -LiteralPath (Join-Path $copy '.hulud-radar-ignore') -Value 'inert fixtures'
 $r = Invoke-Scan $copy
-if ($r.findings.Count -eq 0) {
+# Assert on locations, not on the total: findings that describe the IoC set itself
+# (ioc-freshness) have no path under the scanned tree, so a marker cannot and
+# should not suppress them.
+$normCopy = $copy -replace '\\', '/'
+$leaked = @($r.findings | Where-Object { $_.location -like "*$normCopy*" })
+if ($leaked.Count -eq 0) {
 	Ok '.hulud-radar-ignore suppresses every finding below it'
 } else {
-	Bad '.hulud-radar-ignore suppresses every finding below it' "$($r.findings.Count) findings still reported"
+	Bad '.hulud-radar-ignore suppresses every finding below it' "$($leaked.Count) finding(s) still reference the ignored tree"
 }
 Remove-Item -Recurse -Force $copy
 
@@ -249,6 +254,56 @@ if (Get-Command bash -ErrorAction SilentlyContinue) {
 	}
 } else {
 	Write-Output '  SKIP  parity (bash not available in this image)'
+}
+
+Write-Output ''
+Write-Output '== 11. IoC list freshness'
+$r = Invoke-Scan (Join-Path $Cases 'clean-project')
+Assert-Has $r 'ioc-freshness' 'only the seed package list is in use' 'seed-only list is reported at INFO'
+Assert-Count $r 'medium' 0 'seed-only list does not raise the medium count'
+
+$stale = Join-Path ([System.IO.Path]::GetTempPath()) ('iocs-stale-' + [System.Guid]::NewGuid().ToString('N'))
+Copy-Item -Recurse (Join-Path $Root 'iocs') $stale
+Copy-Item (Join-Path $stale 'packages.txt') (Join-Path $stale 'packages-merged.txt')
+$now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+$env:HULUD_IOC_DIR = $stale
+
+Set-Content -LiteralPath (Join-Path $stale 'packages-merged.meta') -Value "fetched_epoch|$($now - 40 * 86400)`nentries|45"
+$r = Invoke-Scan (Join-Path $Cases 'clean-project')
+Assert-Has $r 'ioc-freshness' 'over the 7-day threshold' 'a list fetched 40 days ago is reported at MEDIUM'
+
+Set-Content -LiteralPath (Join-Path $stale 'packages-merged.meta') -Value "fetched_epoch|$now`nentries|45"
+$r = Invoke-Scan (Join-Path $Cases 'clean-project')
+if ($r.findings | Where-Object { $_.check -eq 'ioc-freshness' }) {
+	Bad 'a freshly fetched list produces no freshness finding' 'still reported'
+} else {
+	Ok 'a freshly fetched list produces no freshness finding'
+}
+
+Set-Content -LiteralPath (Join-Path $stale 'packages-merged.meta') -Value "fetched_epoch|$($now - 3 * 86400)`nentries|45"
+$env:HULUD_MAX_IOC_AGE_DAYS = '1'
+$r = Invoke-Scan (Join-Path $Cases 'clean-project')
+Assert-Has $r 'ioc-freshness' 'over the 1-day threshold' 'HULUD_MAX_IOC_AGE_DAYS overrides the threshold'
+Remove-Item Env:\HULUD_MAX_IOC_AGE_DAYS
+Remove-Item Env:\HULUD_IOC_DIR
+Remove-Item -Recurse -Force $stale
+
+Write-Output ''
+Write-Output '== 12. -Verify against OSV (needs network)'
+$vout = & pwsh -NoProfile -File $Radar -Verify keyv@6.0.0 2>$null
+$vrc = $LASTEXITCODE
+if ($vrc -eq 3 -or -not ($vout -join "`n").Contains('source:')) {
+	Write-Output '  SKIP  -Verify (OSV unreachable)'
+} else {
+	$vtext = $vout -join "`n"
+	if ($vtext -match 'MAL-2026-11524' -and $vtext -match 'verdict: MALICIOUS') {
+		Ok '-Verify reports keyv@6.0.0 as malicious from OSV'
+	} else {
+		Bad '-Verify reports keyv@6.0.0 as malicious from OSV'
+	}
+	if ($vrc -eq 1) { Ok '-Verify exits 1 on a malicious version' } else { Bad '-Verify exits 1 on a malicious version' "got $vrc" }
+	& pwsh -NoProfile -File $Radar -Verify keyv@5.3.1 > $null 2>&1
+	if ($LASTEXITCODE -eq 0) { Ok '-Verify exits 0 on a version OSV has nothing for' } else { Bad '-Verify exits 0 on a version OSV has nothing for' }
 }
 
 Write-Output ''
