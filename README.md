@@ -79,14 +79,12 @@ One task per row, one option per row. Options compose exactly as you would expec
 ### Options
 
 `radar.sh --help` prints this. `radar.ps1` takes the same options in PowerShell
-form — `-Host`, `-HostOnly`, `-FailOn`, `-MaxBundleMb` and so on — with three
-differences:
+form — `-Host`, `-HostOnly`, `-FailOn`, `-MaxBundleMb`, `-Timing` and so on — with
+two differences:
 
 - `-Host` is an alias of `-HostChecks`, because `$Host` is a reserved PowerShell
   variable.
 - There is no `-NoColour`: the PowerShell engine never emits ANSI codes.
-- There is no `-Timing`, and `HULUD_TIMING` has no effect. Per-phase timing exists
-  only in `radar.sh`.
 
 | Option | Effect |
 | --- | --- |
@@ -100,7 +98,7 @@ differences:
 | `--deep-hash` | Hash every JS and JSON file, not only the likely ones. Slower, catches renamed payloads |
 | `--no-git` | Skip the git branch and commit checks |
 | `--no-cache` | Skip the package-manager cache check |
-| `--timing` | Print how long each check takes, on stderr. Use it when a scan feels stalled |
+| `--timing` | Print how long each check takes, on stderr, so a slow scan is never a black box. `radar.ps1` has `-Timing` |
 | `--quiet` | Print the summary only |
 | `--no-colour` | Emit no ANSI codes. `--no-color` is accepted too |
 | `--max-file-kb N` | Skip files larger than N kilobytes. Default 8192 |
@@ -116,7 +114,7 @@ Exit codes: `0` clean, `1` findings at or above `--fail-on`, `2` usage error,
 | `HULUD_IOC_DIR` | Use an alternative IoC set instead of `./iocs` |
 | `HULUD_MAX_IOC_AGE_DAYS` | Staleness threshold for the merged package list. Default 7 |
 | `HULUD_GIT_SINCE` | Widen the git history window. Default `2026-07-01` |
-| `HULUD_TIMING` | Set to `1` for the effect of `--timing`. `radar.sh` only |
+| `HULUD_TIMING` | Set to `1` for the effect of `--timing` / `-Timing` |
 | `HULUD_PS_COMMAND` | Process-lister to use instead of `ps`. Needed on a host without procps, and used by the suites to inject a known process list |
 | `NO_COLOR` | Honoured, same as `--no-colour` |
 
@@ -416,7 +414,7 @@ The JSON shape:
 ```json
 {
   "tool": "shai-hulud-radar",
-  "version": "1.7.1",
+  "version": "1.7.2",
   "ioc_set": "2026.08.06-5",
   "host": "build-agent-04",
   "targets": ["/scan"],
@@ -646,10 +644,10 @@ Verified on:
 
 | Platform | Suite | Result |
 | --- | --- | --- |
-| bash 5.2 on Alpine, BusyBox userland | `run-tests.sh` | 85/85, and 86/86 with `git` and `curl` installed |
-| bash 3.2, the macOS system version | `run-tests.sh` | 85/85 |
-| bash 5.x on Debian 12 slim, GNU coreutils | `run-tests.sh` | 76/76 — no `git`, `curl` or `ps`, so those assertions skip |
-| bash 5.2 with `--network none` | `run-tests.sh` | 78/78 — the network assertions skip or assert the offline path |
+| bash 5.2 on Alpine, BusyBox userland | `run-tests.sh` | 90/90, and 91/91 with `git` and `curl` installed |
+| bash 3.2, the macOS system version | `run-tests.sh` | 90/90 |
+| bash 5.x on Debian 12 slim, GNU coreutils | `run-tests.sh` | 81/81 — no `git`, `curl` or `ps`, so those assertions skip |
+| bash 5.2 with `--network none` | `run-tests.sh` | 83/83 — the network assertions skip or assert the offline path |
 | PowerShell 7.4 on Ubuntu 22.04 arm64 | `run-tests.ps1` | 87/87, including engine parity |
 
 The counts differ by environment because assertions that need a missing tool skip

@@ -309,6 +309,47 @@ else
 fi
 
 echo
+echo "== 9c. a run emits nothing on stderr"
+# Two bugs shipped because verification piped stderr away: an awk character class
+# with an unescaped slash, which silently reduced the bundle prefilter to eleven
+# hardcoded entries with no campaign literals, and $LOCALAPPDATA used without a
+# default, which aborted the run under `set -u`. Both were plainly visible on
+# stderr. This asserts the channel is quiet rather than trusting anyone to look.
+for target in "$CASES/clean-project" "$CASES/app-bundles/infected" "$CASES/lockfile-variants/pnpm"; do
+	bash "$RADAR" --json --no-colour --no-git "$target" >/dev/null 2>"$WORK/stderr.txt"
+	if [ -s "$WORK/stderr.txt" ]; then
+		bad "no stderr output when scanning $(basename "$target")" "$(head -3 "$WORK/stderr.txt")"
+	else
+		ok "no stderr output when scanning $(basename "$target")"
+	fi
+done
+bash "$RADAR" --host-only --json --no-colour >/dev/null 2>"$WORK/stderr.txt"
+if [ -s "$WORK/stderr.txt" ]; then
+	bad "no stderr output in host mode" "$(head -3 "$WORK/stderr.txt")"
+else
+	ok "no stderr output in host mode"
+fi
+
+echo
+echo "== 9d. host mode survives a stripped environment"
+# $LOCALAPPDATA, $APPDATA and friends are absent outside Windows, and `set -u`
+# turns an unguarded reference into an abort. A minimal environment is the cheapest
+# way to catch that whole class.
+# Exit status is deliberately not asserted here. Earlier tests copy malicious
+# fixtures into the temp directory, so host mode finds them and exits 1 — correct
+# behaviour, and nothing to do with the environment. What matters is that the run
+# completes, says something, and stays silent on stderr.
+env -i HOME="$HOME" PATH="$PATH" bash "$RADAR" --host-only --json --no-colour \
+	>"$WORK/out.json" 2>"$WORK/stderr.txt"
+if [ -s "$WORK/stderr.txt" ]; then
+	bad "host mode runs clean with no environment" "$(head -3 "$WORK/stderr.txt")"
+elif grep -q '"findings"' "$WORK/out.json"; then
+	ok "host mode runs clean with no environment"
+else
+	bad "host mode runs clean with no environment" "no report produced"
+fi
+
+echo
 echo "== 10. SARIF output is well formed"
 bash "$RADAR" --sarif --no-colour --no-git "$CASES/infected-2026-08" > "$WORK/out.sarif" 2>/dev/null
 if grep -q '"version": "2.1.0"' "$WORK/out.sarif" && grep -q '"ruleId"' "$WORK/out.sarif"; then

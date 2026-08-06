@@ -39,6 +39,10 @@
 .PARAMETER Update
 	Merge the upstream package feeds from iocs/feeds.txt, then exit.
 
+.PARAMETER Timing
+	Print how long each check takes, on stderr. Use it when a scan feels stalled:
+	every phase announces itself. HULUD_TIMING=1 has the same effect.
+
 .PARAMETER Verify
 	Ask OSV (Open Source Vulnerabilities, osv.dev) whether one exact NAME@VERSION
 	is malicious, then exit. Exits 1 when an advisory exists. Use it to settle an
@@ -75,6 +79,7 @@ param(
 	[int]$MaxFileKb = 8192,
 	[int]$MaxBundleMb = 512,
 	[switch]$Update,
+	[switch]$Timing,
 	[string]$Verify,
 	[switch]$Version
 )
@@ -82,7 +87,7 @@ param(
 $ErrorActionPreference = 'Continue'
 $ProgressPreference = 'SilentlyContinue'
 
-$RadarVersion = '1.7.1'
+$RadarVersion = '1.7.2'
 $SelfDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $IocDir = if ($env:HULUD_IOC_DIR) { $env:HULUD_IOC_DIR } else { Join-Path $SelfDir 'iocs' }
 $GitSince = if ($env:HULUD_GIT_SINCE) { $env:HULUD_GIT_SINCE } else { '2026-07-01' }
@@ -119,6 +124,30 @@ function Write-Note {
 }
 
 function Add-Skipped { param([string]$Reason) $null = $script:Skipped.Add($Reason) }
+
+# Phase timing, matching radar.sh. Written to stderr so it never contaminates
+# -Json or -Sarif. A scan over a large tree can run for minutes; without this the
+# only way to tell progress from a stall is to inspect the process list.
+$script:Timing = $Timing -or ($env:HULUD_TIMING -eq '1')
+$script:PhaseName = ''
+$script:PhaseStart = $null
+
+function Start-Phase {
+	param([string]$Name)
+	if (-not $script:Timing) { return }
+	Stop-Phase
+	$script:PhaseName = $Name
+	$script:PhaseStart = [DateTimeOffset]::UtcNow
+	[Console]::Error.WriteLine("timing: $Name ...")
+}
+
+function Stop-Phase {
+	if (-not $script:Timing) { return }
+	if (-not $script:PhaseName) { return }
+	$secs = [int]([DateTimeOffset]::UtcNow - $script:PhaseStart).TotalSeconds
+	[Console]::Error.WriteLine("timing: $($script:PhaseName) took $($secs)s")
+	$script:PhaseName = ''
+}
 
 # ---------------------------------------------------------------------------
 # IoC loading
@@ -1513,21 +1542,23 @@ if (-not $HostOnly) {
 		Write-Note "honoured $($ignoreDirs.Count) .hulud-radar-ignore marker(s)"
 	}
 
-	Test-ArtefactFiles
-	Test-Hashes
-	Test-InstallHooks
-	Test-IdePersistence
-	Test-AppBundles
-	Test-Workflows
-	Test-Strings
-	Test-Packages
-	Test-Git
-	if ($HostChecks) { Test-Caches }
+	Start-Phase 'artefact-files';  Test-ArtefactFiles
+	Start-Phase 'hashes';          Test-Hashes
+	Start-Phase 'install-hooks';   Test-InstallHooks
+	Start-Phase 'ide-persistence'; Test-IdePersistence
+	Start-Phase 'app-bundles';     Test-AppBundles
+	Start-Phase 'workflows';       Test-Workflows
+	Start-Phase 'signatures';      Test-Strings
+	Start-Phase 'packages';        Test-Packages
+	Start-Phase 'git';             Test-Git
+	if ($HostChecks) { Start-Phase 'package-caches'; Test-Caches }
+	Stop-Phase
 }
 
 if ($HostChecks -or $HostOnly) {
-	if ($HostOnly) { Test-AppBundles }
-	Test-HostPosture
+	if ($HostOnly) { Start-Phase 'app-bundles'; Test-AppBundles }
+	Start-Phase 'host-posture'; Test-HostPosture
+	Stop-Phase
 }
 
 $items = @(Get-UniqueFindings)

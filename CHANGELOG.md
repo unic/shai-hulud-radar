@@ -4,6 +4,39 @@ All notable changes to Shai-Hulud Radar are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.2] - 2026-08-06
+
+Two regressions from 1.7.0, both reported from a real run, and both of a kind that
+should never have reached a user: they announced themselves loudly on stderr while
+I verified with stderr piped away.
+
+### Fixed
+
+- **`awk: nonterminated character class`** in the application-bundle prefilter. An
+  unescaped `/` inside `[A-Za-z0-9_.:/-]` closes the regex literal. The
+  consequence was not cosmetic: the awk pass died, so the prefilter silently fell
+  back to eleven hardcoded entries containing no campaign literals at all. A bundle
+  whose only indicator was `npm-cache.com` would have failed the prefilter and
+  never reached attribution — a false negative introduced while making the check
+  faster.
+- **`LOCALAPPDATA: unbound variable`** aborted the run at the package-cache check
+  on any non-Windows host, so the host checks after it never ran. `set -u` turns an
+  unguarded environment reference into a hard stop.
+
+### Added
+
+- **`-Timing` in `radar.ps1`**, matching `--timing` in `radar.sh`, with
+  `HULUD_TIMING=1` honoured by both. Written through `[Console]::Error` so `-Json`
+  and `-Sarif` stay clean, which is asserted.
+- **Two regression tests for the whole class**, because the specific fixes matter
+  less than never shipping this shape of bug again:
+  - a scan of three different fixtures and a host-mode run must each leave stderr
+    completely empty;
+  - host mode must complete under `env -i`, since `$LOCALAPPDATA`, `$APPDATA` and
+    friends are absent everywhere but Windows.
+
+  Both were confirmed to fail against the broken code before being kept.
+
 ## [1.7.1] - 2026-08-06
 
 ### Fixed

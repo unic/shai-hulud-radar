@@ -22,7 +22,7 @@
 
 set -uo pipefail
 
-VERSION="1.7.1"
+VERSION="1.7.2"
 
 # ---------------------------------------------------------------------------
 # Locate self and the IoC set
@@ -1013,7 +1013,12 @@ check_app_bundles() {
 			n = length(pat)
 			for (i = 1; i <= n; i++) {
 				c = substr(pat, i, 1)
-				if (c ~ /[A-Za-z0-9_.:/-]/) { cur = cur c } else { cur = "" }
+				# The slash must be escaped: an unescaped / closes the regex literal,
+				# and awk reports "nonterminated character class". When that happened
+				# the prefilter silently fell back to eleven hardcoded entries with no
+				# campaign literals in it, which is a false-negative risk, not a
+				# cosmetic error.
+				if (c ~ /[A-Za-z0-9_.:\/-]/) { cur = cur c } else { cur = "" }
 				if (length(cur) > length(best)) best = cur
 			}
 			if (length(best) >= 4) print best
@@ -1352,7 +1357,7 @@ check_caches() {
 	# pattern list to 5,641 entries. Restricted to the index it takes 0.2s.
 	local d
 	for d in "${NPM_CONFIG_CACHE:-$HOME/.npm}/_cacache" "$HOME/.cache/npm/_cacache" \
-	         "$LOCALAPPDATA/npm-cache/_cacache"; do
+	         "${LOCALAPPDATA:-}/npm-cache/_cacache"; do
 		[ -d "$d/index-v5" ] || continue
 		grep -r -l -F -f "$WORK/tgz_patterns.txt" "$d/index-v5" 2>/dev/null | head -20 | while IFS= read -r hit; do
 			[ -z "$hit" ] && continue
