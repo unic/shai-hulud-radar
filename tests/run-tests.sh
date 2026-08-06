@@ -284,6 +284,31 @@ else
 fi
 
 echo
+echo "== 9b. the live-process check needs an interpreter, not a mention"
+# It fired on `ugrep ... Math_Symbol.js` on a real machine: a scanner that flags
+# the act of searching for the payload is worse than useless.
+chmod +x "$CASES/fake-ps.sh" 2>/dev/null
+HULUD_PS_COMMAND="$CASES/fake-ps.sh" bash "$RADAR" --host-only --json --no-colour > "$WORK/out.json" 2>/dev/null
+PROC_HITS="$(awk 'index($0, "\"check\": \"host-process\"") > 0' "$WORK/out.json" | wc -l | tr -d ' ')"
+if [ "$PROC_HITS" = "2" ]; then
+	ok "both interpreter-executed payloads are reported"
+else
+	bad "both interpreter-executed payloads are reported" "expected 2, got $PROC_HITS"
+fi
+for benign in ugrep 'shell-snapshots' 'server.js'; do
+	if awk 'index($0, "\"check\": \"host-process\"") > 0' "$WORK/out.json" | grep -q -F "$benign"; then
+		bad "a process merely mentioning the payload is ignored ($benign)" "reported"
+	else
+		ok "a process merely mentioning the payload is ignored ($benign)"
+	fi
+done
+if awk 'index($0, "\"check\": \"host-process\"") > 0' "$WORK/out.json" | grep -q '"location": "pid 100'; then
+	ok "the pid is extracted from right-aligned ps output"
+else
+	bad "the pid is extracted from right-aligned ps output" "$(awk 'index($0, "host-process") > 0' "$WORK/out.json" | head -1 | cut -c1-120)"
+fi
+
+echo
 echo "== 10. SARIF output is well formed"
 bash "$RADAR" --sarif --no-colour --no-git "$CASES/infected-2026-08" > "$WORK/out.sarif" 2>/dev/null
 if grep -q '"version": "2.1.0"' "$WORK/out.sarif" && grep -q '"ruleId"' "$WORK/out.sarif"; then

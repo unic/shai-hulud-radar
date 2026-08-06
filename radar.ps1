@@ -77,7 +77,7 @@ param(
 $ErrorActionPreference = 'Continue'
 $ProgressPreference = 'SilentlyContinue'
 
-$RadarVersion = '1.6.0'
+$RadarVersion = '1.7.0'
 $SelfDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $IocDir = if ($env:HULUD_IOC_DIR) { $env:HULUD_IOC_DIR } else { Join-Path $SelfDir 'iocs' }
 $GitSince = if ($env:HULUD_GIT_SINCE) { $env:HULUD_GIT_SINCE } else { '2026-07-01' }
@@ -1107,7 +1107,10 @@ function Test-Git {
 	$script:ChecksRun++
 
 	foreach ($root in $Path) {
-		$gitDirs = Get-ChildItem -LiteralPath $root -Recurse -Force -Directory -Filter '.git' -Depth 4 -ErrorAction SilentlyContinue
+		# Both forms. A git worktree or a submodule has .git as a *file* holding a
+		# "gitdir:" pointer, so matching only directories skipped those repositories
+		# silently — including every worktree, which is a common review workflow.
+		$gitDirs = Get-ChildItem -LiteralPath $root -Recurse -Force -Filter '.git' -Depth 4 -ErrorAction SilentlyContinue
 		foreach ($g in $gitDirs) {
 			$repo = Split-Path -Parent $g.FullName
 			$normRepo = Get-NormalisedPath $repo
@@ -1157,6 +1160,7 @@ function Test-Caches {
 	Write-Note 'checking package manager caches for compromised tarballs'
 	$script:ChecksRun++
 
+	# Exact-name set, not a 5,600-alternative regex.
 	$fragments = New-Object System.Collections.Generic.HashSet[string]
 	foreach ($entry in $IocPackages) {
 		$parts = $entry -split ':', 2
@@ -1165,41 +1169,55 @@ function Test-Caches {
 		$null = $fragments.Add("$base-$($parts[1]).tgz")
 	}
 	if ($fragments.Count -eq 0) { return }
-	$pattern = ($fragments | ForEach-Object { [regex]::Escape($_) }) -join '|'
 
 	$userHome = if ($env:HOME) { $env:HOME } else { $env:USERPROFILE }
-	$dirs = @(
-		(Join-Path $userHome '.npm/_cacache'),
-		(Join-Path $userHome '.cache/npm/_cacache'),
-		(Join-Path $userHome '.bun/install/cache'),
-		(Join-Path $userHome '.pnpm-store'),
-		(Join-Path $userHome '.cache/yarn')
-	)
-	if ($env:LOCALAPPDATA) {
-		$dirs += (Join-Path $env:LOCALAPPDATA 'npm-cache\_cacache')
-		$dirs += (Join-Path $env:LOCALAPPDATA 'Yarn\Cache')
-		$dirs += (Join-Path $env:LOCALAPPDATA 'pnpm\store')
-	}
-
 	$reported = 0
-	foreach ($d in $dirs) {
+
+	# Content matters in exactly one place: npm's index-v5, whose small metadata
+	# files carry the tarball URL. npm's content-v2 holds the tarball bodies —
+	# 1.4 GB against index-v5's 9 MB on a normal machine, with nothing matchable
+	# inside, since a tarball's internal paths are all "package/...".
+	$npmIndexes = @(
+		(Join-Path $userHome '.npm/_cacache/index-v5'),
+		(Join-Path $userHome '.cache/npm/_cacache/index-v5')
+	)
+	if ($env:LOCALAPPDATA) { $npmIndexes += (Join-Path $env:LOCALAPPDATA 'npm-cache\_cacache\index-v5') }
+	foreach ($d in $npmIndexes) {
 		if (-not (Test-Path -LiteralPath $d)) { continue }
-		Get-ChildItem -LiteralPath $d -Recurse -Force -File -ErrorAction SilentlyContinue |
-			Select-Object -First 20000 | ForEach-Object {
-				if ($reported -ge 20) { return }
-				if ($_.Name -match $pattern) {
-					Add-Finding 'MEDIUM' 'package-cache' (Get-NormalisedPath $_.FullName) 'cache entry references a compromised tarball — a compromised version was downloaded on this machine at some point'
+		Get-ChildItem -LiteralPath $d -Recurse -Force -File -ErrorAction SilentlyContinue | ForEach-Object {
+			if ($reported -ge 20) { return }
+			$c = Get-Content -LiteralPath $_.FullName -Raw -ErrorAction SilentlyContinue
+			if (-not $c) { return }
+			foreach ($frag in $fragments) {
+				if ($c.Contains($frag)) {
+					Add-Finding 'MEDIUM' 'package-cache' (Get-NormalisedPath $_.FullName) 'npm cache index references a compromised tarball — a compromised version was downloaded on this machine at some point'
 					$reported++
-					return
-				}
-				if ($_.Length -lt 262144 -and $_.Extension -eq '') {
-					$c = Get-Content -LiteralPath $_.FullName -Raw -ErrorAction SilentlyContinue
-					if ($c -and $c -match $pattern) {
-						Add-Finding 'MEDIUM' 'package-cache' (Get-NormalisedPath $_.FullName) 'cache index references a compromised tarball — a compromised version was downloaded on this machine at some point'
-						$reported++
-					}
+					break
 				}
 			}
+		}
+	}
+
+	# Every other store names its files after the package, so match on the name and
+	# never read the contents.
+	$stores = @(
+		(Join-Path $userHome '.local/share/pnpm/store'),
+		(Join-Path $userHome '.pnpm-store'),
+		(Join-Path $userHome '.cache/yarn'),
+		(Join-Path $userHome 'Library/Caches/Yarn'),
+		(Join-Path $userHome '.bun/install/cache')
+	)
+	if ($env:LOCALAPPDATA) {
+		$stores += (Join-Path $env:LOCALAPPDATA 'Yarn\Cache')
+		$stores += (Join-Path $env:LOCALAPPDATA 'pnpm\store')
+	}
+	foreach ($d in $stores) {
+		if (-not (Test-Path -LiteralPath $d)) { continue }
+		Get-ChildItem -LiteralPath $d -Recurse -Force -File -Filter '*.tgz' -ErrorAction SilentlyContinue | ForEach-Object {
+			if ($fragments.Contains($_.Name)) {
+				Add-Finding 'MEDIUM' 'package-cache' (Get-NormalisedPath $_.FullName) 'cached tarball is a compromised release — it was downloaded on this machine at some point'
+			}
+		}
 	}
 }
 
@@ -1230,16 +1248,26 @@ function Test-HostPosture {
 	}
 
 	# 10b. Live processes.
-	$procRegex = 'math_init|Math_Symbol|setup\.mjs|bun_environment|setup_bun'
+	#
+	# Match an interpreter executing the payload, not the payload's name appearing
+	# anywhere in a command line. A bare name match reports every process that
+	# merely mentions the file — including a search tool looking for it.
+	$procRegex = '(^|[/\\])(node|nodejs|bun)([0-9.]*)?(\.exe)?["'']?\s+[^\s]*(math_init\.js|Math_Symbol\.js|bun_environment\.js|setup\.mjs|setup_bun\.js)|(^|[/\\])(math_init|Math_Symbol|bun_environment)\.js(\s|$)'
+	$procToolExclude = '(^|[/\\])(grep|ugrep|rg|ag|ack|find|findstr|Select-String|awk|sed|ps|radar\.sh|radar\.ps1|pwsh|powershell)(\s|$|\.exe)'
 	try {
 		if ($IsWindows -or $env:OS -eq 'Windows_NT') {
-			Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object { $_.CommandLine -and $_.CommandLine -match $procRegex } | ForEach-Object {
+			Get-CimInstance Win32_Process -ErrorAction Stop |
+				Where-Object { $_.CommandLine -and $_.CommandLine -match $procRegex -and $_.CommandLine -notmatch $procToolExclude } | ForEach-Object {
 				Add-Finding 'CRITICAL' 'host-process' "pid $($_.ProcessId)" "running process executes a worm payload: $($_.CommandLine.Substring(0, [Math]::Min(200, $_.CommandLine.Length)))"
 			}
 		} else {
-			$ps = & ps ax 2>$null
+			# Same seam as radar.sh: an overridable process-list command, so the
+			# suites can inject a known list instead of asserting against whatever
+			# happens to be running.
+			$psCmd = if ($env:HULUD_PS_COMMAND) { $env:HULUD_PS_COMMAND } else { 'ps' }
+			$ps = & $psCmd ax 2>$null
 			foreach ($line in $ps) {
-				if ($line -match $procRegex) {
+				if ($line -match $procRegex -and $line -notmatch $procToolExclude) {
 					Add-Finding 'CRITICAL' 'host-process' 'process' "running process executes a worm payload: $($line.Substring(0, [Math]::Min(200, $line.Length)))"
 				}
 			}
@@ -1283,7 +1311,7 @@ function Test-HostPosture {
 		try {
 			Get-ScheduledTask -ErrorAction Stop | ForEach-Object {
 				$actions = ($_.Actions | ForEach-Object { "$($_.Execute) $($_.Arguments)" }) -join ' '
-				if ($actions -match $procRegex) {
+				if ($actions -match $WormArtefactRegex) {
 					Add-Finding 'CRITICAL' 'host-persistence' "ScheduledTask\$($_.TaskPath)$($_.TaskName)" "scheduled task runs a worm artefact: $actions"
 				}
 			}
@@ -1295,7 +1323,7 @@ function Test-HostPosture {
 			if ($null -eq $props) { continue }
 			foreach ($p in $props.PSObject.Properties) {
 				if ($p.Name -like 'PS*') { continue }
-				if ("$($p.Value)" -match $procRegex) {
+				if ("$($p.Value)" -match $WormArtefactRegex) {
 					Add-Finding 'CRITICAL' 'host-persistence' "$key\$($p.Name)" "autostart entry runs a worm artefact: $($p.Value)"
 				}
 			}
@@ -1309,7 +1337,7 @@ function Test-HostPosture {
 			Get-ChildItem -LiteralPath $d -Recurse -Force -File -ErrorAction SilentlyContinue |
 				Select-Object -First 2000 | ForEach-Object {
 					$c = Get-Content -LiteralPath $_.FullName -Raw -ErrorAction SilentlyContinue
-					if ($c -and $c -match "$procRegex|npm-cache\.com") {
+					if ($c -and $c -match $WormArtefactRegex) {
 						Add-Finding 'CRITICAL' 'host-persistence' (Get-NormalisedPath $_.FullName) 'scheduled task or service unit references a worm artefact'
 					}
 				}

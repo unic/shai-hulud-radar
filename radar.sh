@@ -22,7 +22,7 @@
 
 set -uo pipefail
 
-VERSION="1.6.0"
+VERSION="1.7.0"
 
 # ---------------------------------------------------------------------------
 # Locate self and the IoC set
@@ -60,6 +60,7 @@ FAIL_ON="HIGH"
 MAX_FILE_KB=8192
 MAX_BUNDLE_MB=512
 DO_UPDATE=0
+TIMING="${HULUD_TIMING:-0}"   # set before parsing, so --timing is not clobbered
 NO_COLOUR=0
 # The 2026-08 campaign starts on 2026-08-04. Widen this to audit older history.
 GIT_SINCE="${HULUD_GIT_SINCE:-2026-07-01}"
@@ -107,6 +108,8 @@ OPTIONS
   --max-bundle-mb N   Skip application bundles larger than N megabytes.
                       Default: ${MAX_BUNDLE_MB}.
   --quiet             Print the summary only.
+  --timing            Print how long each check takes, on stderr. Use it when a
+                      scan feels stalled: every phase announces itself.
   --no-colour         Disable ANSI colour.
   --update            Merge the upstream package feeds from iocs/feeds.txt into
                       iocs/packages-merged.txt, then exit. Needs curl or wget.
@@ -146,6 +149,7 @@ while [ $# -gt 0 ]; do
 		--json) OUTPUT="json" ;;
 		--sarif) OUTPUT="sarif" ;;
 		--quiet) QUIET=1 ;;
+		--timing) TIMING=1 ;;
 		--no-colour|--no-color) NO_COLOUR=1 ;;
 		--update) DO_UPDATE=1 ;;
 		--verify)
@@ -206,6 +210,26 @@ CHECKS_RUN=0
 CHECKS_SKIPPED=""
 
 note() { [ "$QUIET" = 1 ] || [ "$OUTPUT" != "text" ] && return 0; printf '%s\n' "${C_BLU}::${C_OFF} $*"; }
+
+# Phase timing. Enabled with --timing or HULUD_TIMING=1, and written to stderr so
+# it never contaminates --json or --sarif. A scan over a large tree can run for
+# minutes; without this the only way to tell progress from a stall is to inspect
+# the process tree.
+PHASE_START=""
+PHASE_NAME=""
+phase_begin() {
+	[ "$TIMING" = 1 ] || return 0
+	phase_end
+	PHASE_NAME="$1"
+	PHASE_START="$(date +%s)"
+	printf 'timing: %s ...\n' "$1" >&2
+}
+phase_end() {
+	[ "$TIMING" = 1 ] || return 0
+	[ -n "${PHASE_NAME:-}" ] || return 0
+	printf 'timing: %s took %ss\n' "$PHASE_NAME" "$(( $(date +%s) - PHASE_START ))" >&2
+	PHASE_NAME=""
+}
 warn() { printf '%s\n' "WARN: $*" >&2; }
 
 # add_finding SEVERITY CHECK LOCATION DETAIL
@@ -953,7 +977,22 @@ check_app_bundles() {
 	note "inspecting $(wc -l < "$bundles" | tr -d ' ') application bundle(s)"
 	CHECKS_RUN=$((CHECKS_RUN + 1))
 
-	local b mb regex severity label
+	# One combined pattern file, so a clean bundle is read once instead of once
+	# per pattern. Reading 380 MB of bundles 24 times cost 76 seconds; a single
+	# pass costs one. Attribution only happens for bundles that actually hit,
+	# which on a normal machine is none.
+	local combined="$WORK/bundle_patterns.txt"
+	: > "$combined"
+	printf '%s\n' 'math_init\.js|Math_Symbol\.js|bun_environment\.js' >> "$combined"
+	printf '%s\n' 'node_modules/setup\.mjs|/setup\.mjs"' >> "$combined"
+	awk -F'|' '$2 != "INFO" && $2 != "MEDIUM" { print $1 }' "$STR_LIST" >> "$combined"
+	local fam
+	for fam in $BUNDLE_FAMILIES; do
+		printf 'node_modules/%s(/|")\n' "$fam" >> "$combined"
+		printf '"%s"[[:space:]]*:[[:space:]]*\{[[:space:]]*"files"\n' "$fam" >> "$combined"
+	done
+
+	local b mb regex severity label bmtime bdate
 	while IFS= read -r b; do
 		[ -f "$b" ] || continue
 		mb="$(du -m "$b" 2>/dev/null | awk '{print $1}')"
@@ -962,7 +1001,14 @@ check_app_bundles() {
 			continue
 		fi
 
-		# Packed dropper or payload: the archive shipped the malware.
+		# Stage 1: does this bundle match anything at all?
+		grep -a -q -E -f "$combined" "$b" 2>/dev/null || continue
+
+		# Stage 2: attribute the hits. Only reached by a bundle that matched.
+		bmtime="$(mtime_of "$b")"
+		bdate=""
+		[ -n "${bmtime:-}" ] && bdate="$(fmt_date "$bmtime")"
+
 		if grep -a -q -E 'math_init\.js|Math_Symbol\.js|bun_environment\.js' "$b" 2>/dev/null; then
 			add_finding "CRITICAL" "app-bundle" "$b" 'application bundle packs a worm payload — the build tree that produced this app was infected'
 		elif grep -a -q -E 'node_modules/setup\.mjs|/setup\.mjs"' "$b" 2>/dev/null; then
@@ -987,10 +1033,6 @@ check_app_bundles() {
 		# infection: it says the app depends on a family the worm republished,
 		# so the build needs its resolved version checked.
 		#
-		# Two forms are matched. An .asar header nests directories, so the packed
-		# path never appears as "node_modules/keyv" — the name shows up as a JSON
-		# key next to "files". Bundled require() strings use the path form.
-		#
 		# The name needs a boundary. Without one, node_modules/cacheable also
 		# matches node_modules/cacheable-lookup, which belongs to `got` and is not
 		# in the affected family — observed on a real machine.
@@ -998,10 +1040,6 @@ check_app_bundles() {
 		# A bundle built before the campaign started cannot contain a trojanised
 		# release, so its date settles the question the finding would otherwise
 		# leave open.
-		local fam bmtime bdate
-		bmtime="$(mtime_of "$b")"
-		bdate=""
-		[ -n "${bmtime:-}" ] && bdate="$(fmt_date "$bmtime")"
 		for fam in $BUNDLE_FAMILIES; do
 			grep -a -q -E -e "node_modules/$fam(/|\")" -e "\"$fam\"[[:space:]]*:[[:space:]]*\{[[:space:]]*\"files\"" "$b" 2>/dev/null || continue
 			if [ -n "${bmtime:-}" ] && [ -n "${CAMPAIGN_EPOCH:-}" ] && [ "$bmtime" -lt "$CAMPAIGN_EPOCH" ]; then
@@ -1189,7 +1227,10 @@ check_git() {
 	local root gitdir b subj
 
 	for root in "${TARGETS[@]}"; do
-		find "$root" -maxdepth 4 -type d -name .git -print 2>/dev/null | while IFS= read -r gitdir
+		# Both forms. A git worktree or a submodule has .git as a *file* holding a
+		# "gitdir:" pointer, so matching only directories skipped those repositories
+		# silently — including every worktree, which is a common review workflow.
+		find "$root" -maxdepth 4 -name .git \( -type d -o -type f \) -print 2>/dev/null | while IFS= read -r gitdir
 		do
 			repo="${gitdir%/.git}"
 
@@ -1240,15 +1281,32 @@ check_caches() {
 		"$PKG_LIST" | sort -u > "$WORK/tgz_patterns.txt"
 	[ -s "$WORK/tgz_patterns.txt" ] || return 0
 
+	# Content matters in exactly one place: npm's index-v5, whose small metadata
+	# files carry the tarball URL. npm's content-v2 holds the tarball bodies —
+	# 1.4 GB against index-v5's 9 MB on a normal machine, with nothing matchable
+	# inside, since a tarball's internal paths are all "package/...".
+	#
+	# Grepping the whole cache cost 34 minutes of CPU once --update grew the
+	# pattern list to 5,641 entries. Restricted to the index it takes 0.2s.
 	local d
 	for d in "${NPM_CONFIG_CACHE:-$HOME/.npm}/_cacache" "$HOME/.cache/npm/_cacache" \
-	         "${PNPM_HOME:-$HOME/.local/share/pnpm}/store" "$HOME/.pnpm-store" \
+	         "$LOCALAPPDATA/npm-cache/_cacache"; do
+		[ -d "$d/index-v5" ] || continue
+		grep -r -l -F -f "$WORK/tgz_patterns.txt" "$d/index-v5" 2>/dev/null | head -20 | while IFS= read -r hit; do
+			[ -z "$hit" ] && continue
+			add_finding "MEDIUM" "package-cache" "$hit" "npm cache index references a compromised tarball — a compromised version was downloaded on this machine at some point"
+		done
+	done
+
+	# Every other store names its files after the package, so match on the name
+	# and never read the contents.
+	for d in "${PNPM_HOME:-$HOME/.local/share/pnpm}/store" "$HOME/.pnpm-store" \
 	         "$HOME/.cache/yarn" "$HOME/Library/Caches/Yarn" "$HOME/.bun/install/cache"; do
 		[ -d "$d" ] || continue
-		# _cacache index files hold the tarball URL; the store holds filenames.
-		grep -r -l -F -f "$WORK/tgz_patterns.txt" "$d" 2>/dev/null | head -20 | while IFS= read -r hit; do
-			[ -z "$hit" ] && continue
-			add_finding "MEDIUM" "package-cache" "$hit" "cache entry references a compromised tarball — a compromised version was downloaded on this machine at some point"
+		find "$d" -type f -name '*.tgz' -print 2>/dev/null | while IFS= read -r f; do
+			base="${f##*/}"
+			grep -q -x -F "$base" "$WORK/tgz_patterns.txt" 2>/dev/null && \
+				add_finding "MEDIUM" "package-cache" "$f" "cached tarball is a compromised release — it was downloaded on this machine at some point"
 		done
 	done
 }
@@ -1273,11 +1331,24 @@ check_host() {
 	done
 
 	# 10b. Live processes.
+	#
+	# Match an interpreter executing the payload, not the payload's name appearing
+	# anywhere in a command line. A bare name match reports every process that
+	# merely mentions the file — including a search tool looking for it, which is
+	# how this fired on the machine it was written on:
+	#   ugrep -G --ignore-files ... 'Math_Symbol.js'
+	# Search and shell tooling is excluded outright, since a scanner that flags
+	# the act of scanning is worse than useless.
 	if command -v ps >/dev/null 2>&1; then
-		ps ax 2>/dev/null | grep -E 'math_init|Math_Symbol|setup\.mjs|bun_environment|setup_bun' | grep -v 'grep -E' | while IFS= read -r line; do
-			[ -z "$line" ] && continue
-			add_finding "CRITICAL" "host-process" "pid ${line%% *}" "running process executes a worm payload: $(printf '%s' "$line" | cut -c1-200)"
-		done
+		"${HULUD_PS_COMMAND:-ps}" ax 2>/dev/null \
+			| grep -E '(^|/)(node|nodejs|bun)([0-9.]*)?[[:space:]]+[^[:space:]]*(math_init\.js|Math_Symbol\.js|bun_environment\.js|setup\.mjs|setup_bun\.js)|(^|/)(math_init|Math_Symbol|bun_environment)\.js([[:space:]]|$)' \
+			| grep -v -E '(^|/)(grep|ugrep|rg|ag|ack|find|fgrep|egrep|awk|sed|ps|radar\.sh|radar\.ps1|pwsh|dtrace)([[:space:]]|$)' \
+			| while IFS= read -r line; do
+				[ -z "$line" ] && continue
+				# ps right-aligns the pid, so strip leading blanks before taking it.
+				trimmed="${line#"${line%%[![:space:]]*}"}"
+				add_finding "CRITICAL" "host-process" "pid ${trimmed%% *}" "running process executes a worm payload: $(printf '%s' "$line" | cut -c1-200)"
+			done
 	else
 		skip_check "host-process (ps not found)"
 	fi
@@ -1535,24 +1606,26 @@ if [ "${DO_HOST_ONLY:-0}" != 1 ]; then
 		done
 	fi
 
-	check_artefact_files
-	check_hashes
-	check_install_hooks
-	check_ide_persistence
-	check_app_bundles
-	check_workflows
-	check_strings
-	check_packages
-	check_git
-	[ "$DO_HOST" = 1 ] && check_caches
+	phase_begin "artefact-files";   check_artefact_files
+	phase_begin "hashes";           check_hashes
+	phase_begin "install-hooks";    check_install_hooks
+	phase_begin "ide-persistence";  check_ide_persistence
+	phase_begin "app-bundles";      check_app_bundles
+	phase_begin "workflows";        check_workflows
+	phase_begin "signatures";       check_strings
+	phase_begin "packages";         check_packages
+	phase_begin "git";              check_git
+	if [ "$DO_HOST" = 1 ]; then phase_begin "package-caches"; check_caches; fi
+	phase_end
 fi
 
 if [ "${DO_HOST_ONLY:-0}" = 1 ]; then
 	# Installed applications are part of host posture, not of a project scan.
-	check_app_bundles
+	phase_begin "app-bundles"; check_app_bundles
 fi
 
-[ "$DO_HOST" = 1 ] && check_host
+if [ "$DO_HOST" = 1 ]; then phase_begin "host-posture"; check_host; fi
+phase_end
 
 case "$OUTPUT" in
 	json) report_json ;;

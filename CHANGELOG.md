@@ -4,6 +4,57 @@ All notable changes to Shai-Hulud Radar are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.0] - 2026-08-06
+
+Everything here came from one question — "is my scan stalled, or is it doing
+something?" — asked after `--host ~/Sites` had been running for an hour. It was
+running. It should not have needed an hour.
+
+### Added
+
+- **`--timing`**, and `HULUD_TIMING=1`. Prints how long each check takes, on
+  stderr so it never contaminates `--json` or `--sarif`. A scan over a large tree
+  can run for minutes; without this the only way to tell progress from a stall is
+  to inspect the process tree, which is what actually happened.
+- **`HULUD_PS_COMMAND`** overrides the process-list command in both engines, so
+  the live-process check can be tested against a known list instead of whatever
+  happens to be running. Fixture: `test-cases/fake-ps.sh`.
+
+### Fixed
+
+- **The package-cache check grepped 1.4 GB of tarball bodies.** `--update` grew
+  the pattern list from 42 entries to 5,641, and the check ran
+  `grep -r -F -f patterns ~/.npm/_cacache` across the whole cache. On a real
+  machine that burnt 34 minutes of CPU. The tarball name only ever appears in
+  `_cacache/index-v5`, which is 9 MB against `content-v2`'s 1.4 GB, and a
+  tarball's internal paths are all `package/...` so its body holds nothing
+  matchable. Restricted to the index the check takes one second. Other stores are
+  matched on filename, never contents.
+- **The live-process check reported anything that merely mentioned a payload.**
+  `ps ax | grep 'math_init|Math_Symbol|…'` matched a `ugrep` process searching for
+  those very names, producing a CRITICAL "running process executes a worm payload"
+  on a clean machine. A scanner that flags the act of scanning is worse than
+  useless. Both engines now require an interpreter executing the file —
+  `(node|bun) …/math_init.js` — and exclude search and shell tooling outright. The
+  pid is also extracted correctly from right-aligned `ps` output.
+- **git worktrees and submodules were skipped silently.** `check_git` matched
+  `-type d -name .git`, but a worktree or submodule has `.git` as a *file* holding
+  a `gitdir:` pointer, so those repositories were never visited and reported as
+  though they had been checked. Both forms are discovered now.
+- Application bundles are read once for the prefilter rather than once per
+  pattern. This reduced the work but did not fix the underlying cost; see the
+  known issue below.
+
+### Known issue
+
+- Scanning application bundles runs at roughly 0.4 s per megabyte, so nine
+  bundles totalling 380 MB take about 216 seconds. The cause is measured and
+  understood: an `.asar` is binary with almost no newlines, so a 116 MB archive is
+  effectively one line, and `grep -E -f` with 31 patterns over a single enormous
+  line degrades badly — BSD grep builds one automaton for `-F` and not for
+  multiple `-E` patterns. The fix is a fixed-string prefilter. Only `--host` and
+  `--host-only` scan bundles, so project and CI scans are unaffected.
+
 ## [1.6.0] - 2026-08-06
 
 ### Added

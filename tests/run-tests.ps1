@@ -262,6 +262,33 @@ if ($br -and ($br.findings | Where-Object { $_.location -like '*buntemp-*' })) {
 Remove-Item -Recurse -Force $bunDir
 
 Write-Output ''
+Write-Output '== 9b. the live-process check needs an interpreter, not a mention'
+# It fired on `ugrep ... Math_Symbol.js` on a real machine: a scanner that flags
+# the act of searching for the payload is worse than useless.
+$fakePs = Join-Path $Cases 'fake-ps.sh'
+if (Get-Command sh -ErrorAction SilentlyContinue) {
+	$env:HULUD_PS_COMMAND = $fakePs
+	$out = & pwsh -NoProfile -File $Radar -HostOnly -Json 2>$null
+	Remove-Item Env:\HULUD_PS_COMMAND
+    try { $r = ($out -join "`n") | ConvertFrom-Json } catch { $r = $null }
+	$hits = @($r.findings | Where-Object { $_.check -eq 'host-process' })
+	if ($hits.Count -eq 2) {
+		Ok 'both interpreter-executed payloads are reported'
+	} else {
+		Bad 'both interpreter-executed payloads are reported' "expected 2, got $($hits.Count)"
+	}
+	foreach ($benign in @('ugrep', 'shell-snapshots', 'server.js')) {
+		if ($hits | Where-Object { $_.detail -like "*$benign*" }) {
+			Bad "a process merely mentioning the payload is ignored ($benign)" 'reported'
+		} else {
+			Ok "a process merely mentioning the payload is ignored ($benign)"
+		}
+	}
+} else {
+	Write-Output '  SKIP  live-process check (no sh to run the fixture)'
+}
+
+Write-Output ''
 Write-Output '== 10. SARIF output is well formed'
 $out = & pwsh -NoProfile -File $Radar -Sarif -NoGit (Join-Path $Cases 'infected-2026-08') 2>$null
 try { $sr = ($out -join "`n") | ConvertFrom-Json } catch { $sr = $null }

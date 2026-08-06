@@ -644,6 +644,13 @@ Stated plainly, because a security tool that oversells itself is worse than none
   carry a trojanised release, but an archive re-stamped by a packaging tool or a
   restore could read as newer than it is. The date downgrades a finding; it never
   suppresses a payload or hash match.
+- **Known issue: scanning application bundles is slow.** Roughly 0.4 s per
+  megabyte, so nine bundles totalling 380 MB take about 216 seconds. An `.asar` is
+  binary with almost no newlines, so a 116 MB archive is effectively one line, and
+  `grep -E -f` with 31 patterns over that degrades badly — BSD grep builds a single
+  automaton for `-F` but not for multiple `-E` patterns. Only `--host` and
+  `--host-only` scan bundles; a project scan is unaffected. Use `--timing` to see
+  the per-phase cost, and `--max-bundle-mb` to cap it.
 - **`.asar` matching is a byte scan, not a format parse.** It reads the archive
   in place, so it finds packed filenames and bundled code without unpacking, but
   it cannot tell you which packed file a hit came from. Bundles above
