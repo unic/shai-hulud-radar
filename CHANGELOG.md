@@ -4,6 +4,46 @@ All notable changes to Shai-Hulud Radar are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.1] - 2026-08-06
+
+### Fixed
+
+- **`HULUD_PS_COMMAND` was ignored on a host without `ps`.** The guard tested for
+  `ps` before consulting the override, so an override could not work in exactly
+  the environment that needs one. Found because `debian:12-slim` ships no procps
+  and two assertions failed there while every other image passed. The guard now
+  tests the command actually used, and the skip message names the remedy.
+
+### Documentation
+
+Reviewed the whole README against the code rather than against memory. Corrected:
+
+- The everyday-commands table listed flag *combinations* — `--host-only --json` —
+  which are nothing more than the join of two options documented below it. One task
+  per row now, one option per row in Options, with a sentence stating that options
+  compose exactly as expected. Added rows for scanning several paths at once and
+  for `--timing`.
+- `--timing`, `-h` and `--help` were undocumented, as were the `HULUD_TIMING`,
+  `HULUD_PS_COMMAND` and `NO_COLOR` environment variables. Environment variables
+  now have their own table instead of a run-on sentence.
+- The dependency list claimed `find, grep, awk, sed`; the engine also needs
+  `sort cut tr wc head od du date mktemp xargs`, and degrades gracefully without a
+  SHA-256 tool, `git`, `curl`, a process lister or `ss`/`netstat`/`lsof`. All
+  listed, with which checks skip when each is absent.
+- "Fifteen checks" was wrong and the table mixed real identifiers with a `host-*`
+  wildcard while duplicating `host-payload`. There are twenty-two identifiers; each
+  is now its own row, verified programmatically against both engines.
+- `signature` claimed 30 content signatures; there are 28.
+- The JSON sample carried `"version": "1.0.0"` and `"ioc_set": "2026.08.06-1"`.
+- The verified-platforms table held pre-1.7.0 counts, and omitted that the numbers
+  differ by environment because assertions skip when a tool is missing.
+- The bundle known-issue still described the 216-second `grep -E -f` behaviour that
+  the previous commit replaced.
+- A limitation bullet had two unrelated sentences merged into it.
+
+Also checked and found sound: every internal anchor resolves, every referenced
+file exists, and every documented option is one the parser accepts.
+
 ## [1.7.0] - 2026-08-06
 
 Everything here came from one question — "is my scan stalled, or is it doing

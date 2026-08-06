@@ -22,7 +22,7 @@
 
 set -uo pipefail
 
-VERSION="1.7.0"
+VERSION="1.7.1"
 
 # ---------------------------------------------------------------------------
 # Locate self and the IoC set
@@ -1400,8 +1400,12 @@ check_host() {
 	#   ugrep -G --ignore-files ... 'Math_Symbol.js'
 	# Search and shell tooling is excluded outright, since a scanner that flags
 	# the act of scanning is worse than useless.
-	if command -v ps >/dev/null 2>&1; then
-		"${HULUD_PS_COMMAND:-ps}" ax 2>/dev/null \
+	# Guard on the command actually used, not on `ps`. An override has to work on a
+	# host with no procps — debian:12-slim has none — or the override is useless
+	# exactly where it is most needed.
+	local ps_cmd="${HULUD_PS_COMMAND:-ps}"
+	if command -v "$ps_cmd" >/dev/null 2>&1 || [ -x "$ps_cmd" ]; then
+		"$ps_cmd" ax 2>/dev/null \
 			| grep -E '(^|/)(node|nodejs|bun)([0-9.]*)?[[:space:]]+[^[:space:]]*(math_init\.js|Math_Symbol\.js|bun_environment\.js|setup\.mjs|setup_bun\.js)|(^|/)(math_init|Math_Symbol|bun_environment)\.js([[:space:]]|$)' \
 			| grep -v -E '(^|/)(grep|ugrep|rg|ag|ack|find|fgrep|egrep|awk|sed|ps|radar\.sh|radar\.ps1|pwsh|dtrace)([[:space:]]|$)' \
 			| while IFS= read -r line; do
@@ -1411,7 +1415,7 @@ check_host() {
 				add_finding "CRITICAL" "host-process" "pid ${trimmed%% *}" "running process executes a worm payload: $(printf '%s' "$line" | cut -c1-200)"
 			done
 	else
-		skip_check "host-process (ps not found)"
+		skip_check "host-process (no process lister: install procps or set HULUD_PS_COMMAND)"
 	fi
 
 	# 10c. Payload or dropper anywhere in the usual drop locations.

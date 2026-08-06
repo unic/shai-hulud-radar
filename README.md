@@ -8,8 +8,13 @@ Two engines, one IoC database, identical output:
 
 | Engine | Runs on | Requires |
 | --- | --- | --- |
-| `radar.sh` | Linux, macOS, Alpine, WSL, Git Bash, any container with bash | bash 3.2+, find, grep, awk, sed |
-| `radar.ps1` | Windows, plus PowerShell 7+ on Linux and macOS | Windows PowerShell 5.1+ |
+| `radar.sh` | Linux, macOS, Alpine, WSL, Git Bash, any container with bash | bash 3.2+ and POSIX utilities: `find grep awk sed sort cut tr wc head od du date mktemp xargs` |
+| `radar.ps1` | Windows, plus PowerShell 7+ on Linux and macOS | Windows PowerShell 5.1+, nothing else |
+
+`radar.sh` also uses these when present and reports the check as skipped when not:
+a SHA-256 tool (`sha256sum`, `shasum` or `openssl`), `git`, `curl` or `wget` for
+`--update` and `--verify`, a process lister (`ps`, or `HULUD_PS_COMMAND`), and
+`ss`, `netstat` or `lsof` for the live-connection check.
 
 Neither engine installs anything, and neither needs `npm`, `node`, `jq` or
 network access. Both read the filesystem only. Network access happens on
@@ -52,16 +57,20 @@ for scheduling and for how the list is maintained.
 
 ### Everyday commands
 
+One task per row, one option per row. Options compose exactly as you would expect
+— nothing in the table below behaves differently in combination — so add `--json`,
+`--fail-on` or `--exclude` to any of them. Every option is listed under
+[Options](#options).
+
 | Task | Command |
 | --- | --- |
 | Scan this project | `./radar.sh` |
-| Scan every project and the machine | `./radar.sh --host ~/Sites` |
-| Check a running container or service | `./radar.sh --host-only --json` |
-| Check installed desktop apps | `./radar.sh --host-only` |
-| Settle one dependency version | `./radar.sh --verify keyv@6.0.0` |
-| Refresh the package list | `./radar.sh --update` |
-| Gate a CI build | `./radar.sh --fail-on HIGH .` |
-| Machine-readable report | `./radar.sh --json .` or `--sarif` |
+| Scan a specific path, or several | `./radar.sh ~/Sites/app-one ~/Sites/app-two` |
+| Scan every project, and this machine | `./radar.sh --host ~/Sites` |
+| Check the machine only — installed apps, processes, caches, trust posture | `./radar.sh --host-only` |
+| Settle one dependency version against OSV | `./radar.sh --verify keyv@6.0.0` |
+| Refresh the compromised package list | `./radar.sh --update` |
+| See which phase a slow scan is in | `./radar.sh --timing ~/Sites` |
 | Scan every running container | `./deploy/scan-containers.sh` |
 | Scan Kubernetes pods | `./deploy/scan-k8s.sh -A` |
 
@@ -83,15 +92,27 @@ emits ANSI codes.
 | `--update` | Merge the package feeds, then exit. Exits 1 if no feed is reachable |
 | `--verify NAME@VER` | Ask OSV about one exact version, then exit 1 if an advisory exists |
 | `--deep-hash` | Hash every JS and JSON file, not only the likely ones. Slower, catches renamed payloads |
-| `--no-git`, `--no-cache` | Skip git history, skip package-manager caches |
-| `--quiet`, `--no-colour` | Summary only; no ANSI codes |
-| `--max-file-kb N`, `--max-bundle-mb N` | Size ceilings, default 8192 KB and 512 MB |
+| `--no-git` | Skip the git branch and commit checks |
+| `--no-cache` | Skip the package-manager cache check |
+| `--timing` | Print how long each check takes, on stderr. Use it when a scan feels stalled |
+| `--quiet` | Print the summary only |
+| `--no-colour` | Emit no ANSI codes. `--no-color` is accepted too |
+| `--max-file-kb N` | Skip files larger than N kilobytes. Default 8192 |
+| `--max-bundle-mb N` | Skip application bundles larger than N megabytes. Default 512 |
 | `--version` | Print the tool and IoC set versions |
+| `-h`, `--help` | Print the option list |
 
 Exit codes: `0` clean, `1` findings at or above `--fail-on`, `2` usage error,
-`3` runtime error. Environment: `HULUD_IOC_DIR` points at an alternative IoC set,
-`HULUD_MAX_IOC_AGE_DAYS` changes the staleness threshold, `HULUD_GIT_SINCE`
-widens the git history window.
+`3` runtime error.
+
+| Environment variable | Effect |
+| --- | --- |
+| `HULUD_IOC_DIR` | Use an alternative IoC set instead of `./iocs` |
+| `HULUD_MAX_IOC_AGE_DAYS` | Staleness threshold for the merged package list. Default 7 |
+| `HULUD_GIT_SINCE` | Widen the git history window. Default `2026-07-01` |
+| `HULUD_TIMING` | Set to `1` for the effect of `--timing` |
+| `HULUD_PS_COMMAND` | Process-lister to use instead of `ps`. Needed on a host without procps, and used by the suites to inject a known process list |
+| `NO_COLOR` | Honoured, same as `--no-colour` |
 
 ---
 
@@ -178,7 +199,8 @@ the attacker's RSA public key and publishes it to a public GitHub repository.
 
 ## What it checks
 
-Fifteen checks, each reporting `CRITICAL`, `HIGH`, `MEDIUM` or `INFO`.
+Twenty-two check identifiers, each reporting `CRITICAL`, `HIGH`, `MEDIUM` or
+`INFO`. The identifier appears as `check` in JSON and as `ruleId` in SARIF.
 
 | Check | Severity | What it finds |
 | --- | --- | --- |
@@ -190,13 +212,17 @@ Fifteen checks, each reporting `CRITICAL`, `HIGH`, `MEDIUM` or `INFO`.
 | `ide-persistence` | CRITICAL–INFO | **`.claude/` executing a script inside `.vscode/` or the reverse** — the campaign's cross-link, CRITICAL on its own; `.vscode/tasks.json` with `runOn: folderOpen` (the task label `Environment Setup` is named when present), `.claude/settings.json` command hooks, and any IDE or coding-agent config referencing worm artefacts — `.claude`, `.vscode`, `.cursor`, `.idea`, `.archon`, `.windsurf`, `.continue`, `.gemini`, `.aider`, `.roo`, `.cline`, `.kilocode`, `.opencode` |
 | `app-bundle` | CRITICAL–INFO | Electron `.asar` archives and installed application bundles: a packed payload, the dropper, worm content signatures in bundled code (HIGH and above only — a bundle holds the app's whole dependency tree), and affected package families shipped inside. A family hit in a bundle built before the campaign began is INFO, since it cannot carry a trojanised release |
 | `workflow` | CRITICAL–INFO | `codeql_analysis.yml` carrying worm indicators, `shai-hulud-workflow.yml`, `formatter_*.yml`, `SHA1HULUD` runners, workflows serialising the whole `secrets` context |
-| `signature` | CRITICAL–INFO | 30 content signatures: campaign markers, `npm-cache[.]com`, the Ethereum contract, the pinned Bun release, IMDS and Vault harvesting |
+| `signature` | CRITICAL–INFO | 28 content signatures: campaign markers, `npm-cache[.]com`, the Ethereum contract, the pinned Bun release, IMDS and Vault harvesting |
 | `compromised-version` | HIGH | Exact `name@version` matches in `package.json`, `package-lock.json`, `npm-shrinkwrap.json`, `pnpm-lock.yaml`, `yarn.lock` (v1 and Berry), `bun.lock`, `bun.lockb`, `go.mod` and `go.sum`. npm lockfiles are walked structurally, so minified ones resolve the same as pretty-printed ones |
 | `affected-family` | MEDIUM–INFO | Dependencies in a scope the worm republished, where the exact version is unconfirmed |
 | `git-artefact` | CRITICAL–HIGH | Worm branch names, and commits authored as `claude@users.noreply.github.com` with subject `chore: update config` |
-| `host-payload` | CRITICAL–HIGH | Payloads outside project trees, and a real Bun binary dropped in a temp directory (matched by name and size, so `bun.lock` does not count) |
 | `package-cache` | MEDIUM | A compromised tarball in the npm, pnpm, yarn or bun cache — proof a bad version was downloaded here at some point |
-| `host-*` | CRITICAL–INFO | Run lock `/tmp/tmp.dpkg_*.lock`, live processes running the payload, payloads outside project trees, Bun binaries in temp, cron/systemd/launchd/Scheduled Tasks/registry Run keys, user-level IDE config, live connections to network IoCs |
+| `host-runlock` | CRITICAL–HIGH | `/tmp/tmp.dpkg_14527.lock`, the lock the payload drops, and anything matching `tmp.dpkg_*.lock` |
+| `host-process` | CRITICAL | An interpreter executing a payload — `node …/setup.mjs`, `bun …/math_init.js`. A command line that merely mentions the name does not count |
+| `host-payload` | CRITICAL–HIGH | A payload outside any project tree, and a real Bun binary dropped in a temp directory (matched by name and size, so `bun.lock` does not count) |
+| `host-persistence` | CRITICAL | cron, systemd units, launchd agents, Windows Scheduled Tasks and registry Run keys referencing a worm artefact, plus user-level IDE config that survives a repository reset |
+| `host-network` | MEDIUM | A live connection to an address in `iocs/network.txt` |
+| `host-trace` | HIGH | A worm indicator in shell history or `/etc/hosts` |
 | `credential-exposure` | INFO | Which credentials on this host a preinstall script could read — the rotation list once a hit is confirmed |
 | `context` | INFO | Whether the scan ran in a container or in CI, which changes what a hit means |
 | `ioc-freshness` | MEDIUM–INFO | The compromised package list is stale or seed-only. See [Keeping the compromised package list current](#keeping-the-compromised-package-list-current) |
@@ -278,7 +304,7 @@ The same maintainer's GitHub repositories feed the Go module proxy, so
 | Running containers | `./deploy/scan-containers.sh` — copies app directories out and scans the copy, so it works on distroless and scratch images with no shell |
 | Kubernetes pods | `./deploy/scan-k8s.sh -A` (add `--ephemeral` for images without `tar`) |
 | Recurring cluster scan | `kubectl apply -f deploy/k8s-cronjob.yaml` |
-| Inside a service container | `./radar.sh --host-only --json` as a sidecar or a liveness-adjacent job |
+| Inside a service container | `./radar.sh --host-only` as a sidecar or a liveness-adjacent job |
 
 Nothing in this repository executes code it finds. The scanner image carries no
 Node.js runtime, so a payload it discovers cannot run there.
@@ -384,11 +410,11 @@ The JSON shape:
 ```json
 {
   "tool": "shai-hulud-radar",
-  "version": "1.0.0",
-  "ioc_set": "2026.08.06-1",
+  "version": "1.7.1",
+  "ioc_set": "2026.08.06-5",
   "host": "build-agent-04",
   "targets": ["/scan"],
-  "counts": { "critical": 16, "high": 14, "medium": 5, "info": 0 },
+  "counts": { "critical": 21, "high": 13, "medium": 5, "info": 2 },
   "findings": [
     {
       "severity": "CRITICAL",
@@ -594,11 +620,16 @@ Verified on:
 
 | Platform | Suite | Result |
 | --- | --- | --- |
-| bash 5.2 on Alpine, BusyBox userland | `run-tests.sh` | 80/80, 81/81 with git installed |
-| bash 5.x on Debian 12, GNU coreutils | `run-tests.sh` | 71/71 — no curl, so the network assertions skip |
-| bash 3.2, the macOS system version | `run-tests.sh` | 80/80 |
-| PowerShell 7.4 on Ubuntu 22.04 arm64 | `run-tests.ps1` | 83/83, including engine parity |
-| bash 5.2 with `--network none` | `run-tests.sh` | 73/73 — the network assertions skip or assert the offline path |
+| bash 5.2 on Alpine, BusyBox userland | `run-tests.sh` | 85/85, and 86/86 with `git` and `curl` installed |
+| bash 3.2, the macOS system version | `run-tests.sh` | 85/85 |
+| bash 5.x on Debian 12 slim, GNU coreutils | `run-tests.sh` | 76/76 — no `git`, `curl` or `ps`, so those assertions skip |
+| bash 5.2 with `--network none` | `run-tests.sh` | 78/78 — the network assertions skip or assert the offline path |
+| PowerShell 7.4 on Ubuntu 22.04 arm64 | `run-tests.ps1` | 87/87, including engine parity |
+
+The counts differ by environment because assertions that need a missing tool skip
+rather than fail. The PowerShell suite reports three more than `run-tests.sh` by
+design: the parity checks that run both engines and compare them only work in the
+image carrying both interpreters. Both suite headers state this.
 
 Fixtures live in `test-cases/`. They are inert samples: no real payload, no real
 obfuscated code, no network calls. The malicious hashes in `iocs/hashes.txt` are
@@ -625,12 +656,13 @@ Stated plainly, because a security tool that oversells itself is worse than none
   committed seed holds the confirmed subset. `--update` closes most of the gap and
   the scanner reports when its list is stale, but a version published since the
   last refresh will not match. `--verify` settles individual cases.
-- **Detection is artefact-based.** A repacked payload with new filenames and a
-  new hash evades `malicious-file` and `hash-match`.
+- **Detection is artefact-based.** A repacked payload with new filenames and a new
+  hash evades `malicious-file` and `hash-match`. The behavioural checks —
+  `install-hook`, `ide-persistence`, `publish-manifest`, `signature` — are the
+  durable ones, which is why the package list is not the primary detection.
 - **A `SUSPECT` name with no campaign indicators is reported at INFO.** A payload
   that shares a name with a legitimate file *and* avoids every content signature
-  would be missed by the name check. The hash check is the backstop. The behavioural checks
-  (`install-hook`, `ide-persistence`, `signature`) are the durable ones.
+  would be missed by the name check. The hash check is the backstop.
 - **`--host` network checks are shallow.** They read the local connection table
   and grep shell history. They do not inspect DNS caches or capture traffic.
   Real egress detection belongs at the proxy, using `iocs/network.txt`.
@@ -644,13 +676,17 @@ Stated plainly, because a security tool that oversells itself is worse than none
   carry a trojanised release, but an archive re-stamped by a packaging tool or a
   restore could read as newer than it is. The date downgrades a finding; it never
   suppresses a payload or hash match.
-- **Known issue: scanning application bundles is slow.** Roughly 0.4 s per
-  megabyte, so nine bundles totalling 380 MB take about 216 seconds. An `.asar` is
-  binary with almost no newlines, so a 116 MB archive is effectively one line, and
-  `grep -E -f` with 31 patterns over that degrades badly — BSD grep builds a single
-  automaton for `-F` but not for multiple `-E` patterns. Only `--host` and
-  `--host-only` scan bundles; a project scan is unaffected. Use `--timing` to see
-  the per-phase cost, and `--max-bundle-mb` to cap it.
+- **Scanning application bundles is still the slowest check.** Nine bundles
+  totalling 380 MB take about 97 seconds, down from 216. The cost is governed by
+  pattern count rather than by bytes: twelve literals over a 116 MB archive is
+  immediate, twenty-five take thirteen seconds, because BSD grep does not build a
+  single automaton even for `-F`, and an `.asar` is binary with almost no newlines
+  so a large archive is effectively one line. Raw `cat` of all 380 MB takes one
+  second, so there is no I/O problem to solve. A header-only variant measured 11
+  seconds but lost real findings — a family path can sit in bundled code rather
+  than in the archive listing — so it was rejected. Only `--host` and `--host-only`
+  scan bundles; project and CI scans are unaffected. Use `--timing` for the
+  per-phase and per-bundle cost, and `--max-bundle-mb` to cap it.
 - **`.asar` matching is a byte scan, not a format parse.** It reads the archive
   in place, so it finds packed filenames and bundled code without unpacking, but
   it cannot tell you which packed file a hit came from. Bundles above
