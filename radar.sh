@@ -22,7 +22,7 @@
 
 set -uo pipefail
 
-VERSION="1.4.0"
+VERSION="1.5.0"
 
 # ---------------------------------------------------------------------------
 # Locate self and the IoC set
@@ -417,6 +417,32 @@ ALLOW_LIST="$WORK/ioc_allow.txt";    strip_comments "$IOC_DIR/allowlist.txt" 2>/
 CORROBORATION_REGEX='npm-cache\.com|0xE1f2395ee43e45A1556EC6438a88c31B83493103|eth-mainnet\.nodereal\.io|bun-v1\.3\.13|oven-sh/bun/releases|Here We Go Again|thebeautifulmarchoftime|thebeautifulsnadsoftime|math_init\.js|Math_Symbol\.js|registry\.npmjs\.org/-/npm/v1/tokens'
 
 cut -d'|' -f1 "$HASH_LIST" | tr 'A-Z' 'a-z' | sort > "$WORK/hash_keys.txt"
+
+# Campaign start, used to date-discriminate application bundles.
+CAMPAIGN_EPOCH="$(grep '^first_seen_epoch|' "$IOC_DIR/manifest.txt" 2>/dev/null | cut -d'|' -f2)"
+
+# mtime_of FILE -> epoch seconds, or empty.
+#
+# GNU and BusyBox use `stat -c %Y`; BSD and macOS use `stat -f %m`. Trying them
+# in sequence is not enough: BusyBox reads `-f` as "filesystem status" and exits 0
+# with something that is not a timestamp, so the `||` fallback never fires and a
+# junk value silently reads as "no date". Validate instead of trusting the exit
+# code.
+mtime_of() {
+	local m
+	m="$(stat -c %Y "$1" 2>/dev/null)"
+	case "${m:-}" in ''|*[!0-9]*) m="" ;; esac
+	if [ -z "$m" ]; then
+		m="$(stat -f %m "$1" 2>/dev/null)"
+		case "${m:-}" in ''|*[!0-9]*) m="" ;; esac
+	fi
+	printf '%s' "$m"
+}
+
+# fmt_date EPOCH -> YYYY-MM-DD
+fmt_date() {
+	date -u -r "$1" '+%Y-%m-%d' 2>/dev/null || date -u -d "@$1" '+%Y-%m-%d' 2>/dev/null || echo unknown
+}
 
 # ---------------------------------------------------------------------------
 # JSON-lite extractor: top-level "name" and "version" from a package.json
@@ -928,10 +954,16 @@ check_app_bundles() {
 			add_finding "HIGH" "app-bundle" "$b" 'application bundle packs the setup.mjs dropper'
 		fi
 
-		# Content signatures inside the bundled code.
+		# Content signatures inside the bundled code, HIGH and above only.
+		#
+		# A bundle carries the app's entire dependency tree, so a mid-confidence
+		# string is near-certain to come from a legitimate SDK: 169.254.169.254
+		# matched Claude, Postman and VS Code on a real machine, all of them
+		# bundling an AWS SDK. Nothing is lost by the threshold — a real payload
+		# trips the CRITICAL campaign markers and the payload filename rule.
 		while IFS='|' read -r regex severity label; do
 			[ -z "${regex:-}" ] && continue
-			case "$severity" in INFO) continue ;; esac   # too noisy inside minified bundles
+			case "$severity" in INFO|MEDIUM) continue ;; esac
 			grep -a -q -E -e "$regex" "$b" 2>/dev/null && \
 				add_finding "$severity" "app-bundle" "$b" "bundled code matches: $label"
 		done < "$STR_LIST"
@@ -943,10 +975,25 @@ check_app_bundles() {
 		# Two forms are matched. An .asar header nests directories, so the packed
 		# path never appears as "node_modules/keyv" — the name shows up as a JSON
 		# key next to "files". Bundled require() strings use the path form.
-		local fam
+		#
+		# The name needs a boundary. Without one, node_modules/cacheable also
+		# matches node_modules/cacheable-lookup, which belongs to `got` and is not
+		# in the affected family — observed on a real machine.
+		#
+		# A bundle built before the campaign started cannot contain a trojanised
+		# release, so its date settles the question the finding would otherwise
+		# leave open.
+		local fam bmtime bdate
+		bmtime="$(mtime_of "$b")"
+		bdate=""
+		[ -n "${bmtime:-}" ] && bdate="$(fmt_date "$bmtime")"
 		for fam in $BUNDLE_FAMILIES; do
-			grep -a -q -E -e "node_modules/$fam" -e "\"$fam\"[[:space:]]*:[[:space:]]*\{[[:space:]]*\"files\"" "$b" 2>/dev/null && \
-				add_finding "MEDIUM" "app-bundle" "$b" "bundle ships node_modules/$fam — verify the version the build resolved against iocs/packages.txt"
+			grep -a -q -E -e "node_modules/$fam(/|\")" -e "\"$fam\"[[:space:]]*:[[:space:]]*\{[[:space:]]*\"files\"" "$b" 2>/dev/null || continue
+			if [ -n "${bmtime:-}" ] && [ -n "${CAMPAIGN_EPOCH:-}" ] && [ "$bmtime" -lt "$CAMPAIGN_EPOCH" ]; then
+				add_finding "INFO" "app-bundle" "$b" "bundle ships node_modules/$fam, but it was built ${bdate}, before the campaign began $(fmt_date "$CAMPAIGN_EPOCH") — it cannot contain a trojanised release"
+			else
+				add_finding "MEDIUM" "app-bundle" "$b" "bundle ships node_modules/$fam and was built ${bdate:-at an unknown date}, on or after the campaign began — verify the version the build resolved against iocs/packages.txt"
+			fi
 		done
 	done < "$bundles"
 

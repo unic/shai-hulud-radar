@@ -77,7 +77,7 @@ param(
 $ErrorActionPreference = 'Continue'
 $ProgressPreference = 'SilentlyContinue'
 
-$RadarVersion = '1.4.0'
+$RadarVersion = '1.5.0'
 $SelfDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $IocDir = if ($env:HULUD_IOC_DIR) { $env:HULUD_IOC_DIR } else { Join-Path $SelfDir 'iocs' }
 $GitSince = if ($env:HULUD_GIT_SINCE) { $env:HULUD_GIT_SINCE } else { '2026-07-01' }
@@ -137,6 +137,12 @@ foreach ($line in (Read-IocLines (Join-Path $IocDir 'manifest.txt'))) {
 	if ($parts.Count -eq 2 -and -not $IocManifest.ContainsKey($parts[0])) { $IocManifest[$parts[0]] = $parts[1] }
 }
 $IocSetVersion = if ($IocManifest.ContainsKey('ioc_set_version')) { $IocManifest['ioc_set_version'] } else { 'unknown' }
+# Campaign start, used to date-discriminate application bundles.
+$CampaignEpoch = $null
+if ($IocManifest.ContainsKey('first_seen_epoch')) {
+	$parsed = 0
+	if ([long]::TryParse($IocManifest['first_seen_epoch'], [ref]$parsed)) { $CampaignEpoch = $parsed }
+}
 
 if ($Version) {
 	Write-Output "radar.ps1 $RadarVersion"
@@ -663,8 +669,15 @@ function Test-AppBundles {
 	$null = $meta.Add([PSCustomObject]@{ Severity = 'CRITICAL'; Label = 'application bundle packs a worm payload — the build tree that produced this app was infected' })
 	$null = $patterns.Add('node_modules/setup\.mjs|/setup\.mjs"')
 	$null = $meta.Add([PSCustomObject]@{ Severity = 'HIGH'; Label = 'application bundle packs the setup.mjs dropper' })
+	# Content signatures, HIGH and above only.
+	#
+	# A bundle carries the app's entire dependency tree, so a mid-confidence string
+	# is near-certain to come from a legitimate SDK: 169.254.169.254 matched Claude,
+	# Postman and VS Code on a real machine, all of them bundling an AWS SDK.
+	# Nothing is lost by the threshold — a real payload trips the CRITICAL campaign
+	# markers and the payload filename rule.
 	foreach ($sig in $IocStrings) {
-		if ($sig.Severity -eq 'INFO') { continue }   # too noisy inside minified bundles
+		if ($sig.Severity -eq 'INFO' -or $sig.Severity -eq 'MEDIUM') { continue }
 		$null = $patterns.Add($sig.Regex)
 		$null = $meta.Add([PSCustomObject]@{ Severity = $sig.Severity; Label = "bundled code matches: $($sig.Label)" })
 	}
@@ -672,9 +685,13 @@ function Test-AppBundles {
 		# An .asar header nests directories, so the packed path never appears as
 		# "node_modules/keyv" — the name shows up as a JSON key next to "files".
 		# Bundled require() strings use the path form. Match either.
+		#
+		# The path form needs a boundary: without one, node_modules/cacheable also
+		# matches node_modules/cacheable-lookup, which belongs to `got` and is not
+		# in the affected family — observed on a real machine.
 		$e = [regex]::Escape($fam)
-		$null = $patterns.Add("node_modules/$e|`"$e`"\s*:\s*\{\s*`"files`"")
-		$null = $meta.Add([PSCustomObject]@{ Severity = 'MEDIUM'; Label = "bundle ships node_modules/$fam — verify the version the build resolved against iocs/packages.txt" })
+		$null = $patterns.Add("node_modules/$e(/|`")|`"$e`"\s*:\s*\{\s*`"files`"")
+		$null = $meta.Add([PSCustomObject]@{ Severity = 'MEDIUM'; Family = $fam; Label = "bundle ships node_modules/$fam" })
 	}
 	$patternArray = $patterns.ToArray()
 
@@ -687,10 +704,25 @@ function Test-AppBundles {
 		}
 		$hits = Get-BinaryMatches -File $b -Patterns $patternArray
 		$payloadHit = $hits.Contains(0)
+		# A bundle built before the campaign started cannot contain a trojanised
+		# release, so its date settles the question a family hit would otherwise
+		# leave open.
+		$bMtime = [int64]([DateTimeOffset]$item.LastWriteTimeUtc).ToUnixTimeSeconds()
+		$bDate = $item.LastWriteTimeUtc.ToString('yyyy-MM-dd')
 		foreach ($i in $hits) {
 			# The dropper line is redundant once the payload itself is present.
 			if ($i -eq 1 -and $payloadHit) { continue }
-			Add-Finding $meta[$i].Severity 'app-bundle' $b $meta[$i].Label
+			$m = $meta[$i]
+			if ($m.Family) {
+				if ($null -ne $CampaignEpoch -and $bMtime -lt $CampaignEpoch) {
+					$campaignDate = [DateTimeOffset]::FromUnixTimeSeconds($CampaignEpoch).ToString('yyyy-MM-dd')
+					Add-Finding 'INFO' 'app-bundle' $b "$($m.Label), but it was built $bDate, before the campaign began $campaignDate — it cannot contain a trojanised release"
+				} else {
+					Add-Finding 'MEDIUM' 'app-bundle' $b "$($m.Label) and was built $bDate, on or after the campaign began — verify the version the build resolved against iocs/packages.txt"
+				}
+			} else {
+				Add-Finding $m.Severity 'app-bundle' $b $m.Label
+			}
 		}
 	}
 

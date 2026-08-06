@@ -151,6 +151,30 @@ $r = Invoke-Scan (Join-Path $Cases 'infected-2026-08')
 Assert-Has $r 'malicious-file' 'worm indicators present in the file' 'setup.mjs carrying worm indicators escalates to CRITICAL'
 
 Write-Output ''
+Write-Output '== 5e. application bundle dating and family boundaries'
+$r = Invoke-Scan (Join-Path $Cases 'app-bundles/dated')
+Assert-Has $r 'app-bundle' 'before the campaign began' 'a bundle predating the campaign is reported at INFO, not MEDIUM'
+Assert-Count $r 'medium' 0 'a pre-campaign bundle raises no medium finding'
+$bad = $r.findings | Where-Object { $_.check -eq 'app-bundle' -and $_.detail -match 'node_modules/cacheable(?![-\w])' }
+if ($bad) {
+	Bad 'cacheable-lookup is not mistaken for the cacheable family' 'matched without a name boundary'
+} else {
+	Ok 'cacheable-lookup is not mistaken for the cacheable family'
+}
+Assert-Has $r 'app-bundle' 'node_modules/keyv' 'a flat-path asar header still resolves the keyv family'
+Assert-Has $r 'app-bundle' 'node_modules/cacheable-request' 'cacheable-request is matched on its own name'
+
+# A bundle whose only match is a cloud-metadata address is a bundled SDK, not a
+# finding: Claude, Postman and VS Code all tripped this on a real machine.
+$r = Invoke-Scan (Join-Path $Cases 'app-bundles/sdk-noise')
+Assert-Count $r 'medium' 0 'a bundle containing only an IMDS address raises no medium finding'
+if ($r.findings | Where-Object { $_.check -eq 'app-bundle' }) {
+	Bad 'bundled SDK strings produce no app-bundle finding'
+} else {
+	Ok 'bundled SDK strings produce no app-bundle finding'
+}
+
+Write-Output ''
 Write-Output '== 6. hash matching fires on an injected hash'
 $iocTmp = Join-Path ([System.IO.Path]::GetTempPath()) ('iocs-' + [System.Guid]::NewGuid().ToString('N'))
 Copy-Item -Recurse (Join-Path $Root 'iocs') $iocTmp

@@ -172,6 +172,31 @@ rc="$(scan "$CASES/infected-2026-08" --no-git)"
 assert_has malicious-file 'worm indicators present in the file' "setup.mjs carrying worm indicators escalates to CRITICAL"
 
 echo
+echo "== 5e. application bundle dating and family boundaries"
+# Fixture is backdated to 2025-10-06, ten months before the campaign, and contains
+# cacheable-lookup, which is NOT in the affected family.
+rc="$(scan "$CASES/app-bundles/dated" --no-git)"
+assert_has app-bundle 'before the campaign began' "a bundle predating the campaign is reported at INFO, not MEDIUM"
+assert_count medium 0 "a pre-campaign bundle raises no medium finding"
+if awk -v c='"check": "app-bundle"' 'index($0, c) > 0' "$WORK/out.json" | grep -q 'node_modules/cacheable '; then
+	bad "cacheable-lookup is not mistaken for the cacheable family" "matched without a name boundary"
+else
+	ok "cacheable-lookup is not mistaken for the cacheable family"
+fi
+assert_has app-bundle 'node_modules/keyv' "a flat-path asar header still resolves the keyv family"
+assert_has app-bundle 'node_modules/cacheable-request' "cacheable-request is matched on its own name"
+
+# A bundle whose only match is a cloud-metadata address is a bundled SDK, not a
+# finding: Claude, Postman and VS Code all tripped this on a real machine.
+rc="$(scan "$CASES/app-bundles/sdk-noise" --no-git)"
+assert_count medium 0 "a bundle containing only an IMDS address raises no medium finding"
+if awk 'index($0, "\"check\": \"app-bundle\"") > 0' "$WORK/out.json" | grep -q .; then
+	bad "bundled SDK strings produce no app-bundle finding" "$(awk 'index($0, "app-bundle") > 0' "$WORK/out.json" | head -1)"
+else
+	ok "bundled SDK strings produce no app-bundle finding"
+fi
+
+echo
 echo "== 6. hash matching fires on an injected hash"
 IOC_TMP="$WORK/iocs"
 cp -R "$ROOT/iocs" "$IOC_TMP"

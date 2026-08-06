@@ -4,6 +4,39 @@ All notable changes to Shai-Hulud Radar are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.0] - 2026-08-06
+
+Findings from running the app-bundle check natively against 70 installed macOS
+applications. It produced six mid-severity findings, all of them noise, and each
+one pointed at a fixable imprecision.
+
+### Added
+
+- **Bundle date discrimination.** An application bundle built before the campaign
+  began cannot contain a trojanised release, so its mtime settles a question the
+  finding previously left open. A family hit in a pre-campaign bundle is now INFO
+  with the date and the reason, instead of MEDIUM with "verify the version". The
+  campaign start lives in `iocs/manifest.txt` as `first_seen_epoch`, so it is data
+  rather than a constant in code. Notion Calendar ships `keyv` and
+  `cacheable-request` and was built 2025-10-06, ten months before the trojanised
+  release existed — now stated plainly rather than left to the reader.
+
+### Fixed
+
+- **Family names matched without a word boundary**, so `node_modules/cacheable`
+  also matched `node_modules/cacheable-lookup`, a `got` dependency that is not in
+  the affected family. Both engines now require `/` or `"` after the name.
+- **Bundle content signatures fired at MEDIUM**, which is the wrong threshold for
+  an archive holding an app's entire dependency tree: `169.254.169.254` matched
+  Claude, Postman and VS Code, all three bundling an AWS SDK. Bundle scanning is
+  now HIGH-and-above only. Nothing is lost — a real payload trips the CRITICAL
+  campaign markers and the payload filename rule.
+- **`mtime_of` returned junk on BusyBox.** Trying `stat -f %m` before `stat -c %Y`
+  looked reasonable, but BusyBox reads `-f` as "filesystem status" and exits 0
+  with a non-timestamp, so the `||` fallback never fired and every bundle read as
+  undated. It now validates that the value is numeric instead of trusting the exit
+  code. Verified on BusyBox, GNU coreutils and macOS BSD stat.
+
 ## [1.4.0] - 2026-08-06
 
 The compromised package list was the weakest part of the system: `--update`

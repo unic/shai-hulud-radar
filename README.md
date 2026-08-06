@@ -124,7 +124,7 @@ Fifteen checks, each reporting `CRITICAL`, `HIGH`, `MEDIUM` or `INFO`.
 | `publish-manifest` | CRITICAL–HIGH | A `package.json` whose `"files"` array lists `setup.mjs`, `math_init.js` or `Math_Symbol.js` — the package is configured to ship the artefact to the registry. CRITICAL when an install hook also runs it, which is the shape the compromised `core/keyv/package.json` had |
 | `trust-posture` | HIGH–INFO | `security.workspace.trust.enabled: false`, `task.allowAutomaticTasks: "on"`, and the count of projects with Claude Code trust already accepted — each removes the prompt that otherwise gates the IDE route |
 | `ide-persistence` | CRITICAL–INFO | **`.claude/` executing a script inside `.vscode/` or the reverse** — the campaign's cross-link, CRITICAL on its own; `.vscode/tasks.json` with `runOn: folderOpen` (the task label `Environment Setup` is named when present), `.claude/settings.json` command hooks, and any IDE or coding-agent config referencing worm artefacts — `.claude`, `.vscode`, `.cursor`, `.idea`, `.archon`, `.windsurf`, `.continue`, `.gemini`, `.aider`, `.roo`, `.cline`, `.kilocode`, `.opencode` |
-| `app-bundle` | CRITICAL–MEDIUM | Electron `.asar` archives and installed application bundles: a packed payload, the dropper, worm content signatures in bundled code, and affected package families shipped inside |
+| `app-bundle` | CRITICAL–INFO | Electron `.asar` archives and installed application bundles: a packed payload, the dropper, worm content signatures in bundled code (HIGH and above only — a bundle holds the app's whole dependency tree), and affected package families shipped inside. A family hit in a bundle built before the campaign began is INFO, since it cannot carry a trojanised release |
 | `workflow` | CRITICAL–INFO | `codeql_analysis.yml` carrying worm indicators, `shai-hulud-workflow.yml`, `formatter_*.yml`, `SHA1HULUD` runners, workflows serialising the whole `secrets` context |
 | `signature` | CRITICAL–INFO | 30 content signatures: campaign markers, `npm-cache[.]com`, the Ethereum contract, the pinned Bun release, IMDS and Vault harvesting |
 | `compromised-version` | HIGH | Exact `name@version` matches in `package.json`, `package-lock.json`, `npm-shrinkwrap.json`, `pnpm-lock.yaml`, `yarn.lock` (v1 and Berry), `bun.lock`, `bun.lockb`, `go.mod` and `go.sum`. npm lockfiles are walked structurally, so minified ones resolve the same as pretty-printed ones |
@@ -440,11 +440,11 @@ Verified on:
 
 | Platform | Suite | Result |
 | --- | --- | --- |
-| bash 5.2 on Alpine, BusyBox userland | `run-tests.sh` | 72/72 |
-| bash 5.x on Debian 12, GNU coreutils | `run-tests.sh` | 66/66 — no curl, so the network assertions skip |
-| bash 3.2, the macOS system version | `run-tests.sh` | 72/72 |
-| PowerShell 7.4 on Ubuntu 22.04 arm64 | `run-tests.ps1` | 75/75, including engine parity |
-| bash 5.2 with `--network none` | `run-tests.sh` | 66/66 — the network assertions skip or assert the offline path |
+| bash 5.2 on Alpine, BusyBox userland | `run-tests.sh` | 79/79 |
+| bash 5.x on Debian 12, GNU coreutils | `run-tests.sh` | 71/71 — no curl, so the network assertions skip |
+| bash 3.2, the macOS system version | `run-tests.sh` | 79/79 |
+| PowerShell 7.4 on Ubuntu 22.04 arm64 | `run-tests.ps1` | 82/82, including engine parity |
+| bash 5.2 with `--network none` | `run-tests.sh` | 73/73 — the network assertions skip or assert the offline path |
 
 Fixtures live in `test-cases/`. They are inert samples: no real payload, no real
 obfuscated code, no network calls. The malicious hashes in `iocs/hashes.txt` are
@@ -486,6 +486,10 @@ Stated plainly, because a security tool that oversells itself is worse than none
 - **`--host` cannot read VS Code's per-workspace trust decisions.** Those live in
   a SQLite store, not in JSON, so the trust check reports the global settings and
   the Claude Code project count, not which specific folders you have trusted.
+- **Bundle dating relies on mtime.** A bundle built before the campaign cannot
+  carry a trojanised release, but an archive re-stamped by a packaging tool or a
+  restore could read as newer than it is. The date downgrades a finding; it never
+  suppresses a payload or hash match.
 - **`.asar` matching is a byte scan, not a format parse.** It reads the archive
   in place, so it finds packed filenames and bundled code without unpacking, but
   it cannot tell you which packed file a hit came from. Bundles above
