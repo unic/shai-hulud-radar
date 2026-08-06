@@ -402,14 +402,17 @@ Only `deploy/k8s-cronjob.yaml` needs a registry. Every other path — both engin
 `scan-containers.sh`, `scan-k8s.sh`, the CI templates — clones the repository and
 runs the script, so skip this unless you want recurring in-cluster scans.
 
-Nothing is published by default, so the manifest fails with `ImagePullBackOff`
-until an image exists. `ci/release-image.yml` builds and pushes one to GitHub
-Container Registry:
+`.github/workflows/release-image.yml` builds and pushes the image to GitHub
+Container Registry. It is live in this repository — unlike the templates in `ci/`,
+which are for consumer repositories to scan their own code. Publish a version by
+tagging it:
 
 ```bash
-cp ci/release-image.yml .github/workflows/
-git tag v1.8.2 && git push origin v1.8.2     # or run the workflow by hand
+git tag v1.8.2 && git push origin v1.8.2     # or: gh workflow run release-image.yml
 ```
+
+Until a version has been published the manifest fails with `ImagePullBackOff`,
+because a tag that has never been built does not exist.
 
 No personal access token is involved: a workflow's built-in `GITHUB_TOKEN` can
 write packages once `permissions: packages: write` is declared. Pushing from a

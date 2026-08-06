@@ -1,6 +1,8 @@
 # Build and publish the scanner image to GitHub Container Registry.
 #
-# Copy into .github/workflows/release-image.yml
+# This one is live rather than a template. The other files in ci/ are templates for
+# consumer repositories to scan *their* code; this publishes *this* repository's own
+# image, so it belongs in .github/workflows where it actually runs.
 #
 # No personal access token is needed: the workflow's built-in GITHUB_TOKEN can
 # write packages once `permissions: packages: write` is declared. That is the

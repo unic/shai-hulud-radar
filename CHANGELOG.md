@@ -8,8 +8,11 @@ All notable changes to Shai-Hulud Radar are documented here. The format follows
 
 ### Added
 
-- **`ci/release-image.yml`** builds and publishes the scanner image to GitHub
-  Container Registry. `deploy/k8s-cronjob.yaml` had referenced
+- **`.github/workflows/release-image.yml`** builds and publishes the scanner image
+  to GitHub Container Registry. It is live rather than a template: the other files
+  in `ci/` are templates for consumer repositories to scan their own code, whereas
+  this publishes this repository's own image, so a copy sitting in `ci/` would never
+  have run. `deploy/k8s-cronjob.yaml` had referenced
   `ghcr.io/unic/shai-hulud-radar:latest` since it was written, but nothing ever
   published there, so the manifest could only ever fail with `ImagePullBackOff` —
   an aspirational reference presented as a working one.
