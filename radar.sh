@@ -192,6 +192,10 @@ fi
 # Workspace
 # ---------------------------------------------------------------------------
 
+# Defined before the --update branch, which exits before the IoC-loading section.
+META_FILE="$IOC_DIR/packages-merged.meta"
+MAX_IOC_AGE_DAYS="${HULUD_MAX_IOC_AGE_DAYS:-7}"
+
 WORK="$(mktemp -d 2>/dev/null || mktemp -d -t hulud)" || { echo "ERROR: cannot create a temp directory" >&2; exit 3; }
 trap 'rm -rf "$WORK"' EXIT INT TERM
 
@@ -247,23 +251,27 @@ sha256_of() {
 # ---------------------------------------------------------------------------
 
 do_update() {
-	local fetch="" url fmt tmp out="$IOC_DIR/packages-merged.txt" count
+	local fetch="" url fmt tmp out="$IOC_DIR/packages-merged.txt" count feeds_configured feeds_ok
 	if command -v curl >/dev/null 2>&1; then fetch="curl -fsSL"
 	elif command -v wget >/dev/null 2>&1; then fetch="wget -qO-"
 	else echo "ERROR: --update needs curl or wget" >&2; exit 3; fi
 
 	tmp="$WORK/merged.txt"
 	: > "$WORK/feed_meta.txt"
+	feeds_configured=0
+	feeds_ok=0
 	grep -v '^[[:space:]]*#' "$IOC_DIR/packages.txt" 2>/dev/null | grep -v '^[[:space:]]*$' > "$tmp"
 
 	while IFS='|' read -r url fmt; do
 		case "$url" in ''|\#*) continue ;; esac
+		feeds_configured=$((feeds_configured + 1))
 		note "fetching $url"
 		if ! $fetch "$url" > "$WORK/feed.raw" 2>/dev/null; then
 			warn "feed unreachable: $url"
 			printf 'feed_unreachable|%s\n' "$url" >> "$WORK/feed_meta.txt"
 			continue
 		fi
+		feeds_ok=$((feeds_ok + 1))
 		printf 'feed|%s|sha256=%s|lines=%s\n' "$url" \
 			"$(sha256_of "$WORK/feed.raw" 2>/dev/null || echo unknown)" \
 			"$(wc -l < "$WORK/feed.raw" | tr -d ' ')" >> "$WORK/feed_meta.txt"
@@ -288,12 +296,21 @@ do_update() {
 		echo "fetched_utc|$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 		echo "entries|$count"
 		echo "seed_entries|$(grep -c . "$IOC_DIR/packages.txt" 2>/dev/null || echo 0)"
+		echo "feeds_ok|$feeds_ok"
+		echo "feeds_configured|$feeds_configured"
 		cat "$WORK/feed_meta.txt" 2>/dev/null
 	} > "$META_FILE"
 
 	echo "merged package list written: $out ($count entries)"
 	echo "provenance written: $META_FILE"
 	echo "the scanner picks packages-merged.txt up automatically on the next run"
+	if [ "$feeds_configured" -gt 0 ] && [ "$feeds_ok" -eq 0 ]; then
+		# Every feed failed. The list is seed-only, so exiting 0 here would reset
+		# the freshness clock while adding nothing — a silent downgrade.
+		echo "ERROR: no feed could be reached: the list is seed-only ($count entries). Fix connectivity and re-run." >&2
+		return 1
+	fi
+	return 0
 }
 
 # Point verification against OSV. The bulk OSV dump is 218 MB, so it is no use
@@ -355,7 +372,7 @@ fi
 
 if [ "$DO_UPDATE" = 1 ]; then
 	do_update
-	exit 0
+	exit $?
 fi
 
 # ---------------------------------------------------------------------------
@@ -364,17 +381,17 @@ fi
 
 strip_comments() { sed -e 's/\r$//' "$1" 2>/dev/null | grep -v '^[[:space:]]*#' | grep -v '^[[:space:]]*$'; }
 
-META_FILE="$IOC_DIR/packages-merged.meta"
-MAX_IOC_AGE_DAYS="${HULUD_MAX_IOC_AGE_DAYS:-7}"
 PKG_LIST="$WORK/ioc_packages.txt"
 PKG_LIST_SOURCE=""
 PKG_LIST_AGE_DAYS=""
+FEEDS_OK=""
 
 if [ -f "$IOC_DIR/packages-merged.txt" ]; then
 	strip_comments "$IOC_DIR/packages-merged.txt" | sort -u > "$PKG_LIST"
 	PKG_LIST_SOURCE="packages-merged.txt"
 	# The merged list ages: the campaign keeps republishing, so a list fetched a
 	# fortnight ago under-reports silently. Make that visible.
+	FEEDS_OK="$(grep '^feeds_ok|' "$META_FILE" 2>/dev/null | cut -d'|' -f2)"
 	fetched="$(grep '^fetched_epoch|' "$META_FILE" 2>/dev/null | cut -d'|' -f2)"
 	if [ -n "${fetched:-}" ]; then
 		now="$(date -u +%s 2>/dev/null || echo 0)"
@@ -443,43 +460,60 @@ END { if (name != "" && version != "") print name ":" version }
 # Lockfile parsers, all pure awk
 # ---------------------------------------------------------------------------
 
-parse_package_lock() {
-	# Handles lockfileVersion 1, 2 and 3, with the version either on the same
-	# line as the package key or on a later line.
-	awk '
-	function version_on_line(line,    s, v) {
-		if (match(line, /"version"[[:space:]]*:[[:space:]]*"[^"]+"/)) {
-			s = substr(line, RSTART, RLENGTH)
-			if (match(s, /"[^"]+"$/)) return substr(s, RSTART + 1, RLENGTH - 2)
-		}
-		return ""
+# Structural JSON walk, not a line scan. A line scan mis-associates versions in a
+# minified lockfile: "node_modules/keyv" and the root package's "version" land on
+# the same line, so the wrong version is reported — silently, which is the worst
+# failure mode for a scanner. This tracks the key that introduced each object, so
+# pretty and minified input give identical results.
+#
+# Handles lockfileVersion 1 (nested "dependencies") and 2/3 ("packages" keyed by
+# node_modules path).
+AWK_LOCK='
+function emit(d, ver,    name, key, parent) {
+	key = objkey[d]
+	parent = objkey[d - 1]
+	if (key ~ /node_modules\//) {
+		name = key
+		while (match(name, /node_modules\//)) { name = substr(name, RSTART + 13) }
+		if (name != "") print name ":" ver
+		return
 	}
-	{
-		line = $0
-		# lockfileVersion 2/3: "node_modules/<name>" or nested node_modules paths
-		if (match(line, /"node_modules\/[^"]+"/)) {
-			k = substr(line, RSTART + 1, RLENGTH - 2)
-			while (match(k, /node_modules\//)) { k = substr(k, RSTART + 13) }
-			pkg = k
-			v = version_on_line(line)
-			if (v != "") { print pkg ":" v; pkg = "" }
-			next
-		}
-		# lockfileVersion 1: "<name>": { "version": "x" }
-		if (match(line, /^[[:space:]]*"(@[^"\/]+\/)?[a-zA-Z0-9._-]+"[[:space:]]*:[[:space:]]*\{/)) {
-			if (match(line, /"(@[^"\/]+\/)?[a-zA-Z0-9._-]+"/)) {
-				pkg = substr(line, RSTART + 1, RLENGTH - 2)
-				v = version_on_line(line)
-				if (v != "") { print pkg ":" v; pkg = "" }
+	if (parent == "dependencies" && key != "" && key !~ /\//) {
+		print key ":" ver
+	}
+}
+{
+	line = $0
+	n = length(line)
+	for (i = 1; i <= n; i++) {
+		c = substr(line, i, 1)
+		if (instr) {
+			if (esc) { esc = 0; buf = buf c; continue }
+			if (c == "\\") { esc = 1; continue }
+			if (c == "\"") {
+				instr = 0
+				if (expectval) {
+					if (curkey[depth] == "version") emit(depth, buf)
+					expectval = 0
+				} else {
+					pend = buf
+				}
+				continue
 			}
-			next
+			buf = buf c
+			continue
 		}
-		if (pkg != "") {
-			v = version_on_line(line)
-			if (v != "") { print pkg ":" v; pkg = "" }
-		}
+		if (c == "\"") { instr = 1; buf = ""; continue }
+		if (c == ":") { curkey[depth] = pend; expectval = 1; continue }
+		if (c == "{" || c == "[") { depth++; objkey[depth] = curkey[depth - 1]; expectval = 0; continue }
+		if (c == "}" || c == "]") { delete curkey[depth]; delete objkey[depth]; depth--; expectval = 0; continue }
+		if (c == ",") { expectval = 0; continue }
 	}
-	' "$1" 2>/dev/null
+}
+'
+
+parse_package_lock() {
+	awk "$AWK_LOCK" "$1" 2>/dev/null
 }
 
 parse_pnpm_lock() {
@@ -1038,6 +1072,9 @@ check_packages() {
 	if [ "$PKG_LIST_SOURCE" = "packages.txt (seed only)" ]; then
 		add_finding "INFO" "ioc-freshness" "$IOC_DIR/packages.txt" \
 			"only the seed package list is in use ($(wc -l < "$PKG_LIST" | tr -d ' ') entries, publicly confirmed versions only) — run 'radar.sh --update' to merge the community feeds; behavioural checks are unaffected"
+	elif [ "${FEEDS_OK:-1}" = "0" ]; then
+		add_finding "MEDIUM" "ioc-freshness" "$META_FILE" \
+			'the last --update reached no feed, so the merged list is seed-only — fix connectivity and re-run before trusting a clean version result'
 	elif [ -n "$PKG_LIST_AGE_DAYS" ] && [ "$PKG_LIST_AGE_DAYS" -gt "$MAX_IOC_AGE_DAYS" ]; then
 		add_finding "MEDIUM" "ioc-freshness" "$META_FILE" \
 			"the merged package list was fetched ${PKG_LIST_AGE_DAYS} days ago, over the ${MAX_IOC_AGE_DAYS}-day threshold — the campaign republishes continuously, so re-run 'radar.sh --update' before trusting a clean version result"

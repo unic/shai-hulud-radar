@@ -191,11 +191,14 @@ if ($Verify) {
 if ($Update) {
 	$merged = New-Object System.Collections.Generic.HashSet[string]
 	$feedMeta = New-Object System.Collections.ArrayList
+	$feedsConfigured = 0
+	$feedsOk = 0
 	foreach ($l in (Read-IocLines (Join-Path $IocDir 'packages.txt'))) { $null = $merged.Add($l.Trim()) }
 	foreach ($feed in (Read-IocLines (Join-Path $IocDir 'feeds.txt'))) {
 		$parts = $feed -split '\|'
 		$url = $parts[0]
 		$fmt = if ($parts.Count -gt 1) { $parts[1] } else { 'colon' }
+		$feedsConfigured++
 		Write-Output ":: fetching $url"
 		try {
 			$body = (Invoke-WebRequest -Uri $url -UseBasicParsing -ErrorAction Stop).Content
@@ -207,6 +210,7 @@ if ($Update) {
 		$sha = [BitConverter]::ToString(
 			[System.Security.Cryptography.SHA256]::Create().ComputeHash(
 				[System.Text.Encoding]::UTF8.GetBytes($body))).Replace('-', '').ToLower()
+		$feedsOk++
 		$null = $feedMeta.Add("feed|$url|sha256=$sha|lines=$(($body -split "`r?`n").Count)")
 		foreach ($l in ($body -split "`r?`n")) {
 			$l = ($l -replace '#.*$', '').Trim()
@@ -233,12 +237,20 @@ if ($Update) {
 		"fetched_epoch|$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())",
 		"fetched_utc|$([DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ'))",
 		"entries|$($clean.Count)",
-		"seed_entries|$((Read-IocLines (Join-Path $IocDir 'packages.txt')).Count)"
+		"seed_entries|$((Read-IocLines (Join-Path $IocDir 'packages.txt')).Count)",
+		"feeds_ok|$feedsOk",
+		"feeds_configured|$feedsConfigured"
 	) + $feedMeta
 	$meta | Set-Content -LiteralPath $metaOut -Encoding UTF8
 
 	Write-Output "merged package list written: $out ($($merged.Count) entries)"
 	Write-Output "provenance written: $metaOut"
+	if ($feedsConfigured -gt 0 -and $feedsOk -eq 0) {
+		# Every feed failed. The list is seed-only, so exiting 0 here would reset
+		# the freshness clock while adding nothing — a silent downgrade.
+		Write-Error "no feed could be reached: the list is seed-only ($($merged.Count) entries). Fix connectivity and re-run."
+		exit 1
+	}
 	exit 0
 }
 
@@ -254,7 +266,11 @@ if (-not (Test-Path -LiteralPath $PackageListFile)) {
 } elseif (Test-Path -LiteralPath $MetaFile) {
 	# The merged list ages: the campaign keeps republishing, so a list fetched a
 	# fortnight ago under-reports silently. Make that visible.
-	$fetchedLine = (Read-IocLines $MetaFile) | Where-Object { $_ -like 'fetched_epoch|*' } | Select-Object -First 1
+	$metaLines = Read-IocLines $MetaFile
+	$script:FeedsOk = $null
+	$feedsOkLine = $metaLines | Where-Object { $_ -like 'feeds_ok|*' } | Select-Object -First 1
+	if ($feedsOkLine) { $script:FeedsOk = [int]($feedsOkLine -split '\|')[1] }
+	$fetchedLine = $metaLines | Where-Object { $_ -like 'fetched_epoch|*' } | Select-Object -First 1
 	if ($fetchedLine) {
 		$fetched = 0
 		if ([long]::TryParse(($fetchedLine -split '\|')[1], [ref]$fetched) -and $fetched -gt 0) {
@@ -820,36 +836,73 @@ function Get-TopLevelNameVersion {
 	}
 }
 
-# Line parser for lockfileVersion 1, 2 and 3. It deliberately avoids
-# ConvertFrom-Json: every v2 and v3 lockfile carries a "" key for the root
-# package, and ConvertFrom-Json rejects the whole document over it unless
-# -AsHashtable is available, which Windows PowerShell 5.1 does not have.
+# Structural JSON walk, not a line scan and not ConvertFrom-Json.
+#
+# A line scan mis-associates versions in a minified lockfile: "node_modules/keyv"
+# and the root package's "version" land on the same line, so the wrong version is
+# reported — silently, which is the worst failure mode for a scanner.
+#
+# ConvertFrom-Json is unusable here for a different reason: every lockfileVersion
+# 2 and 3 file carries a "" key for the root package, and ConvertFrom-Json rejects
+# the whole document over it unless -AsHashtable is available, which Windows
+# PowerShell 5.1 does not have.
+#
+# Tracking the key that introduced each object gives identical results for pretty
+# and minified input, and covers lockfileVersion 1 (nested "dependencies") as well
+# as 2 and 3 ("packages" keyed by node_modules path).
 function Get-PackageLockEntries {
 	param([string]$File)
 	$out = New-Object System.Collections.ArrayList
-	$pkg = $null
-	foreach ($line in (Get-Content -LiteralPath $File -ErrorAction SilentlyContinue)) {
-		$ver = $null
-		$vm = [regex]::Match($line, '"version"\s*:\s*"([^"]+)"')
-		if ($vm.Success) { $ver = $vm.Groups[1].Value }
+	$body = Get-Content -LiteralPath $File -Raw -ErrorAction SilentlyContinue
+	if (-not $body) { return $out }
 
-		# lockfileVersion 2/3: "node_modules/<name>", possibly nested
-		$nm = [regex]::Match($line, '"node_modules/[^"]+"')
-		if ($nm.Success) {
-			$k = $nm.Value.Trim('"')
-			while ($k.Contains('node_modules/')) { $k = $k.Substring($k.IndexOf('node_modules/') + 13) }
-			$pkg = $k
-			if ($ver) { $null = $out.Add("${pkg}:${ver}"); $pkg = $null }
+	$depth = 0
+	$inStr = $false
+	$esc = $false
+	$buf = New-Object System.Text.StringBuilder
+	$pend = ''
+	$expectValue = $false
+	$curKey = @{}
+	$objKey = @{}
+
+	foreach ($ch in $body.ToCharArray()) {
+		$c = [string]$ch
+		if ($inStr) {
+			if ($esc) { $esc = $false; $null = $buf.Append($c); continue }
+			if ($c -eq '\') { $esc = $true; continue }
+			if ($c -eq '"') {
+				$inStr = $false
+				$tok = $buf.ToString()
+				if ($expectValue) {
+					if ($curKey[$depth] -eq 'version') {
+						$key = [string]$objKey[$depth]
+						$parent = [string]$objKey[($depth - 1)]
+						if ($key -match 'node_modules/') {
+							$name = $key
+							while ($name.Contains('node_modules/')) { $name = $name.Substring($name.IndexOf('node_modules/') + 13) }
+							if ($name) { $null = $out.Add("${name}:${tok}") }
+						} elseif ($parent -eq 'dependencies' -and $key -and -not $key.Contains('/')) {
+							$null = $out.Add("${key}:${tok}")
+						}
+					}
+					$expectValue = $false
+				} else {
+					$pend = $tok
+				}
+				continue
+			}
+			$null = $buf.Append($c)
 			continue
 		}
-		# lockfileVersion 1: "<name>": { "version": "x" }
-		$km = [regex]::Match($line, '^\s*"((?:@[^"/]+/)?[a-zA-Z0-9._-]+)"\s*:\s*\{')
-		if ($km.Success) {
-			$pkg = $km.Groups[1].Value
-			if ($ver) { $null = $out.Add("${pkg}:${ver}"); $pkg = $null }
-			continue
+		switch ($c) {
+			'"' { $inStr = $true; $null = $buf.Clear() }
+			':' { $curKey[$depth] = $pend; $expectValue = $true }
+			'{' { $depth++; $objKey[$depth] = $curKey[($depth - 1)]; $expectValue = $false }
+			'[' { $depth++; $objKey[$depth] = $curKey[($depth - 1)]; $expectValue = $false }
+			'}' { $curKey.Remove($depth); $objKey.Remove($depth); $depth--; $expectValue = $false }
+			']' { $curKey.Remove($depth); $objKey.Remove($depth); $depth--; $expectValue = $false }
+			',' { $expectValue = $false }
 		}
-		if ($pkg -and $ver) { $null = $out.Add("${pkg}:${ver}"); $pkg = $null }
 	}
 	return $out
 }
@@ -941,6 +994,9 @@ function Test-Packages {
 	if ($PackageListSource -eq 'packages.txt (seed only)') {
 		Add-Finding 'INFO' 'ioc-freshness' (Get-NormalisedPath $PackageListFile) `
 			"only the seed package list is in use ($($IocPackages.Count) entries, publicly confirmed versions only) — run 'radar.ps1 -Update' to merge the community feeds; behavioural checks are unaffected"
+	} elseif ($null -ne $script:FeedsOk -and $script:FeedsOk -eq 0) {
+		Add-Finding 'MEDIUM' 'ioc-freshness' (Get-NormalisedPath $MetaFile) `
+			'the last -Update reached no feed, so the merged list is seed-only — fix connectivity and re-run before trusting a clean version result'
 	} elseif ($null -ne $PackageListAgeDays -and $PackageListAgeDays -gt $MaxIocAgeDays) {
 		Add-Finding 'MEDIUM' 'ioc-freshness' (Get-NormalisedPath $MetaFile) `
 			"the merged package list was fetched $PackageListAgeDays days ago, over the $MaxIocAgeDays-day threshold — the campaign republishes continuously, so re-run 'radar.ps1 -Update' before trusting a clean version result"

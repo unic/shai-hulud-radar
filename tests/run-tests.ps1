@@ -100,6 +100,16 @@ foreach ($v in $variants.Keys) {
 $r = Invoke-Scan (Join-Path $Cases 'lockfile-variants/pnpm')
 Assert-Has $r 'affected-family' '@onereach/sdk' 'pnpm lockfile: @onereach scope flagged as an affected family'
 
+# Minified lockfiles put the root package's version on the same line as a
+# node_modules key. A line-based parser reports the wrong version and says nothing
+# about it, so both shapes are asserted explicitly.
+$r = Invoke-Scan (Join-Path $Cases 'lockfile-variants/npm-minified-v3')
+Assert-Has $r 'compromised-version' 'keyv@6.0.0' 'minified lockfileVersion 3: keyv@6.0.0 resolved, not the root 1.0.0'
+Assert-Has $r 'compromised-version' 'flat-cache@6.1.24' 'minified lockfileVersion 3: nested node_modules path resolved'
+$r = Invoke-Scan (Join-Path $Cases 'lockfile-variants/npm-minified-v1')
+Assert-Has $r 'compromised-version' 'keyv@6.0.0' 'minified lockfileVersion 1: keyv@6.0.0 resolved'
+Assert-Has $r 'compromised-version' 'file-entry-cache@11.1.6' 'minified lockfileVersion 1: nested dependency resolved'
+
 Write-Output ''
 Write-Output '== 4b. folderOpen task carrying the campaign label'
 $r = Invoke-Scan (Join-Path $Cases 'folderopen-label')
@@ -287,6 +297,35 @@ Assert-Has $r 'ioc-freshness' 'over the 1-day threshold' 'HULUD_MAX_IOC_AGE_DAYS
 Remove-Item Env:\HULUD_MAX_IOC_AGE_DAYS
 Remove-Item Env:\HULUD_IOC_DIR
 Remove-Item -Recurse -Force $stale
+
+Write-Output ''
+Write-Output '== 11b. -Update writes a list and its provenance (needs network)'
+$upd = Join-Path ([System.IO.Path]::GetTempPath()) ('iocs-upd-' + [System.Guid]::NewGuid().ToString('N'))
+Copy-Item -Recurse (Join-Path $Root 'iocs') $upd
+Remove-Item -Force (Join-Path $upd 'packages-merged.txt'), (Join-Path $upd 'packages-merged.meta') -ErrorAction SilentlyContinue
+$env:HULUD_IOC_DIR = $upd
+& pwsh -NoProfile -File $Radar -Update > $null 2>&1
+$updOk = $LASTEXITCODE -eq 0
+$mergedPath = Join-Path $upd 'packages-merged.txt'
+$metaPath = Join-Path $upd 'packages-merged.meta'
+if ($updOk -and (Test-Path -LiteralPath $mergedPath)) {
+	$lines = @(Get-Content -LiteralPath $mergedPath)
+	Ok "-Update writes packages-merged.txt ($($lines.Count) entries)"
+	$meta = if (Test-Path -LiteralPath $metaPath) { Get-Content -LiteralPath $metaPath -Raw } else { '' }
+	if ($meta -match 'fetched_epoch\|[0-9]') { Ok '-Update records the fetch time in packages-merged.meta' } else { Bad '-Update records the fetch time in packages-merged.meta' }
+	if ($meta -match 'feed\|.*\|sha256=[0-9a-f]') { Ok "-Update records each feed's SHA-256" } else { Bad "-Update records each feed's SHA-256" }
+	if ($lines -contains 'keyv:6.0.0') { Ok 'the merged list contains keyv:6.0.0' } else { Bad 'the merged list contains keyv:6.0.0' }
+	$r = Invoke-Scan (Join-Path $Cases 'clean-project')
+	if ($r.findings | Where-Object { $_.check -eq 'ioc-freshness' }) {
+		Bad 'a list just written by -Update is not reported as stale' 'still flagged'
+	} else {
+		Ok 'a list just written by -Update is not reported as stale'
+	}
+} else {
+	Write-Output '  SKIP  -Update (feed unreachable)'
+}
+Remove-Item Env:\HULUD_IOC_DIR
+Remove-Item -Recurse -Force $upd -ErrorAction SilentlyContinue
 
 Write-Output ''
 Write-Output '== 12. -Verify against OSV (needs network)'

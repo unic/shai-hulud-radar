@@ -45,6 +45,25 @@ existed, but nothing reported whether it had ever been run or how long ago.
 
 ### Fixed
 
+- **`--update` was broken by this release's own change** and shipped that way for
+  one commit: `META_FILE` was defined after the `--update` branch exits, so
+  `set -u` killed it. No test exercised `--update`, which is why it got through.
+  Both suites now smoke-test it end to end — that the list is written, that the
+  provenance records a fetch time and a feed SHA-256, that `keyv:6.0.0` survives
+  the merge, and that a freshly written list is not reported as stale.
+- **`--update` exited 0 when every feed was unreachable**, writing a seed-only
+  list stamped with the current time. That reset the freshness clock while adding
+  nothing — a silent downgrade, and the worst kind. It now exits 1, records
+  `feeds_ok|0`, and the freshness check reports that state at MEDIUM regardless of
+  age. Verified with `--network none`.
+- **The package-lock parser mis-read minified lockfiles, silently.** A line scan
+  sees `"node_modules/keyv"` and the root package's `"version"` on the same line
+  and reports the root version, so `keyv@6.0.0` went undetected while the scan
+  said clean. Both engines now walk the JSON structurally, tracking the key that
+  introduced each object, so pretty and minified input give identical results.
+  Covers lockfileVersion 1 nested `dependencies` and 2/3 `packages` keys,
+  including nested `node_modules/a/node_modules/b` paths. Fixtures added for
+  minified v1 and v3.
 - The `.hulud-radar-ignore` assertion in `run-tests.sh` matched
   `"findings": [` at end of line, which stays true when findings follow, so it
   passed regardless. Both suites now assert on finding *locations*. This surfaced

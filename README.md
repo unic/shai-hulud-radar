@@ -127,7 +127,7 @@ Fifteen checks, each reporting `CRITICAL`, `HIGH`, `MEDIUM` or `INFO`.
 | `app-bundle` | CRITICAL–MEDIUM | Electron `.asar` archives and installed application bundles: a packed payload, the dropper, worm content signatures in bundled code, and affected package families shipped inside |
 | `workflow` | CRITICAL–INFO | `codeql_analysis.yml` carrying worm indicators, `shai-hulud-workflow.yml`, `formatter_*.yml`, `SHA1HULUD` runners, workflows serialising the whole `secrets` context |
 | `signature` | CRITICAL–INFO | 30 content signatures: campaign markers, `npm-cache[.]com`, the Ethereum contract, the pinned Bun release, IMDS and Vault harvesting |
-| `compromised-version` | HIGH | Exact `name@version` matches in `package.json`, `package-lock.json`, `npm-shrinkwrap.json`, `pnpm-lock.yaml`, `yarn.lock` (v1 and Berry), `bun.lock`, `bun.lockb`, `go.mod` and `go.sum` |
+| `compromised-version` | HIGH | Exact `name@version` matches in `package.json`, `package-lock.json`, `npm-shrinkwrap.json`, `pnpm-lock.yaml`, `yarn.lock` (v1 and Berry), `bun.lock`, `bun.lockb`, `go.mod` and `go.sum`. npm lockfiles are walked structurally, so minified ones resolve the same as pretty-printed ones |
 | `affected-family` | MEDIUM–INFO | Dependencies in a scope the worm republished, where the exact version is unconfirmed |
 | `git-artefact` | CRITICAL–HIGH | Worm branch names, and commits authored as `claude@users.noreply.github.com` with subject `chore: update config` |
 | `host-payload` | CRITICAL–HIGH | Payloads outside project trees, and a real Bun binary dropped in a temp directory (matched by name and size, so `bun.lock` does not count) |
@@ -274,6 +274,9 @@ Three layers handle that:
 ./radar.sh --update              # ~5,650 entries from the configured feed
 ./radar.sh --verify keyv@6.0.0   # authoritative answer for one version
 ```
+
+`--update` exits 1 if no feed could be reached, rather than quietly writing a
+seed-only list and resetting the freshness clock.
 
 The scanner prefers `packages-merged.txt` when it exists and prints which list it
 used:
@@ -437,11 +440,11 @@ Verified on:
 
 | Platform | Suite | Result |
 | --- | --- | --- |
-| bash 5.2 on Alpine, BusyBox userland | `run-tests.sh` | 63/63 |
-| bash 5.x on Debian 12, GNU coreutils | `run-tests.sh` | 60/60 — no curl, so the OSV assertions skip |
-| bash 3.2, the macOS system version | `run-tests.sh` | 63/63 |
-| PowerShell 7.4 on Ubuntu 22.04 arm64 | `run-tests.ps1` | 66/66, including engine parity |
-| bash 5.2 with `--network none` | `run-tests.sh` | 60/60 — the three OSV assertions skip cleanly |
+| bash 5.2 on Alpine, BusyBox userland | `run-tests.sh` | 72/72 |
+| bash 5.x on Debian 12, GNU coreutils | `run-tests.sh` | 66/66 — no curl, so the network assertions skip |
+| bash 3.2, the macOS system version | `run-tests.sh` | 72/72 |
+| PowerShell 7.4 on Ubuntu 22.04 arm64 | `run-tests.ps1` | 75/75, including engine parity |
+| bash 5.2 with `--network none` | `run-tests.sh` | 66/66 — the network assertions skip or assert the offline path |
 
 Fixtures live in `test-cases/`. They are inert samples: no real payload, no real
 obfuscated code, no network calls. The malicious hashes in `iocs/hashes.txt` are

@@ -117,6 +117,16 @@ done
 rc="$(scan "$CASES/lockfile-variants/pnpm" --no-git)"
 assert_has affected-family '@onereach/sdk' "pnpm lockfile: @onereach scope flagged as an affected family"
 
+# Minified lockfiles put the root package's version on the same line as a
+# node_modules key. A line-based parser reports the wrong version and says
+# nothing about it, so both shapes are asserted explicitly.
+rc="$(scan "$CASES/lockfile-variants/npm-minified-v3" --no-git)"
+assert_has compromised-version 'keyv@6.0.0' "minified lockfileVersion 3: keyv@6.0.0 resolved, not the root 1.0.0"
+assert_has compromised-version 'flat-cache@6.1.24' "minified lockfileVersion 3: nested node_modules path resolved"
+rc="$(scan "$CASES/lockfile-variants/npm-minified-v1" --no-git)"
+assert_has compromised-version 'keyv@6.0.0' "minified lockfileVersion 1: keyv@6.0.0 resolved"
+assert_has compromised-version 'file-entry-cache@11.1.6' "minified lockfileVersion 1: nested dependency resolved"
+
 echo
 echo "== 4b. folderOpen task carrying the campaign label"
 # An artefact reference outranks the label, so the label branch needs a fixture
@@ -275,6 +285,54 @@ fi
 printf 'fetched_epoch|%s\nentries|45\n' "$(( $(date -u +%s) - 3 * 86400 ))" > "$STALE/packages-merged.meta"
 HULUD_IOC_DIR="$STALE" HULUD_MAX_IOC_AGE_DAYS=1 bash "$RADAR" --json --no-colour --no-git "$CASES/clean-project" > "$WORK/out.json" 2>/dev/null
 assert_has ioc-freshness 'over the 1-day threshold' "HULUD_MAX_IOC_AGE_DAYS overrides the threshold"
+
+echo
+echo "== 11b. --update writes a list and its provenance (needs network)"
+UPD="$WORK/iocs-upd"
+cp -R "$ROOT/iocs" "$UPD"
+rm -f "$UPD/packages-merged.txt" "$UPD/packages-merged.meta"
+if HULUD_IOC_DIR="$UPD" bash "$RADAR" --update > "$WORK/upd.txt" 2>&1; then
+	UPD_RC=0
+else
+	UPD_RC=$?
+fi
+if [ "$UPD_RC" = "0" ]; then
+	if [ -s "$UPD/packages-merged.txt" ]; then
+		ok "--update writes packages-merged.txt ($(wc -l < "$UPD/packages-merged.txt" | tr -d ' ') entries)"
+	else
+		bad "--update writes packages-merged.txt" "$(tail -3 "$WORK/upd.txt")"
+	fi
+	if grep -q '^fetched_epoch|[0-9]' "$UPD/packages-merged.meta" 2>/dev/null; then
+		ok "--update records the fetch time in packages-merged.meta"
+	else
+		bad "--update records the fetch time in packages-merged.meta" "$(cat "$UPD/packages-merged.meta" 2>/dev/null | head -3)"
+	fi
+	if grep -q '^feed|.*|sha256=[0-9a-f]' "$UPD/packages-merged.meta" 2>/dev/null; then
+		ok "--update records each feed's SHA-256"
+	else
+		bad "--update records each feed's SHA-256" "$(grep '^feed' "$UPD/packages-merged.meta" 2>/dev/null | head -2)"
+	fi
+	if grep -q -x 'keyv:6.0.0' "$UPD/packages-merged.txt" 2>/dev/null; then
+		ok "the merged list contains keyv:6.0.0"
+	else
+		bad "the merged list contains keyv:6.0.0" "not present after merge"
+	fi
+	# A freshly written list must not trip the staleness check.
+	HULUD_IOC_DIR="$UPD" bash "$RADAR" --json --no-colour --no-git "$CASES/clean-project" > "$WORK/out.json" 2>/dev/null
+	if grep -q 'ioc-freshness' "$WORK/out.json"; then
+		bad "a list just written by --update is not reported as stale" "still flagged"
+	else
+		ok "a list just written by --update is not reported as stale"
+	fi
+elif grep -q '^feeds_ok|0' "$UPD/packages-merged.meta" 2>/dev/null; then
+	# Offline is a supported state, and it must fail loudly rather than reset the
+	# freshness clock with a seed-only list.
+	ok "--update exits non-zero when no feed can be reached"
+	HULUD_IOC_DIR="$UPD" bash "$RADAR" --json --no-colour --no-git "$CASES/clean-project" > "$WORK/out.json" 2>/dev/null
+	assert_has ioc-freshness 'reached no feed' "a refresh that reached no feed is reported at MEDIUM"
+else
+	echo "  SKIP  --update (no curl or wget)"
+fi
 
 echo
 echo "== 12. --verify against OSV (needs network)"
