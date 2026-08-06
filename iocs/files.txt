@@ -4,14 +4,21 @@
 # A pattern with "/" matches the tail of the path (suffix match).
 # Severity: CRITICAL | HIGH | MEDIUM | INFO
 #
-# NOTE ON FALSE POSITIVES: "setup.mjs" is a plausible legitimate filename.
-# The scanner reports it as HIGH on its own and escalates to CRITICAL when the
-# hash matches, the file sits in .claude/ or .vscode/, or a preinstall hook
-# references it.
+# SEVERITY "SUSPECT" means the filename alone proves nothing, because a
+# legitimate file of that name exists in the wild. The scanner grades it by
+# content: worm indicators inside -> CRITICAL, otherwise INFO. Paths listed in
+# allowlist.txt are dropped outright. The hash check runs independently, so a
+# renamed-but-identical payload is still caught.
+#
+# Observed collisions that forced this:
+#   Math_Symbol.js  regenerate-unicode-properties/General_Category/Math_Symbol.js
+#                   is Unicode General_Category data, pulled in by
+#                   @babel/preset-env, so it sits in most JS projects.
+#   setup.mjs       motion-dom/dist/es/gestures/utils/setup.mjs is a real module.
 
 # --- 2026-08 "Here We Go Again": dropper + payload ---
-setup.mjs|HIGH|Dropper used by the 2026-08 wave (downloads Bun, executes the payload)
-Math_Symbol.js|CRITICAL|First-generation credential-harvesting payload
+setup.mjs|SUSPECT|Dropper name used by the 2026-08 wave (downloads Bun, executes the payload)
+Math_Symbol.js|SUSPECT|First-generation credential-harvesting payload name
 math_init.js|CRITICAL|Second-generation (worm-republished) credential-harvesting payload
 
 # --- 2026-08: IDE / agent persistence, the new infection mechanism ---

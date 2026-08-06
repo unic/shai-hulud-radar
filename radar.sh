@@ -22,7 +22,7 @@
 
 set -uo pipefail
 
-VERSION="1.1.0"
+VERSION="1.2.0"
 
 # ---------------------------------------------------------------------------
 # Locate self and the IoC set
@@ -287,6 +287,12 @@ FILE_LIST="$WORK/ioc_files.txt";     strip_comments "$IOC_DIR/files.txt" > "$FIL
 STR_LIST="$WORK/ioc_strings.txt";    strip_comments "$IOC_DIR/strings.txt" > "$STR_LIST"
 FAM_LIST="$WORK/ioc_families.txt";   strip_comments "$IOC_DIR/packages-families.txt" > "$FAM_LIST"
 NET_LIST="$WORK/ioc_network.txt";    strip_comments "$IOC_DIR/network.txt" > "$NET_LIST"
+ALLOW_LIST="$WORK/ioc_allow.txt";    strip_comments "$IOC_DIR/allowlist.txt" 2>/dev/null | cut -d'|' -f1 > "$ALLOW_LIST"
+
+# Corroboration for an ambiguous filename. Deliberately campaign-specific: a
+# legitimate file that happens to share a name with the payload will not contain
+# any of these. Keep in step with $CorroborationRegex in radar.ps1.
+CORROBORATION_REGEX='npm-cache\.com|0xE1f2395ee43e45A1556EC6438a88c31B83493103|eth-mainnet\.nodereal\.io|bun-v1\.3\.13|oven-sh/bun/releases|Here We Go Again|thebeautifulmarchoftime|thebeautifulsnadsoftime|math_init\.js|Math_Symbol\.js|registry\.npmjs\.org/-/npm/v1/tokens'
 
 cut -d'|' -f1 "$HASH_LIST" | tr 'A-Z' 'a-z' | sort > "$WORK/hash_keys.txt"
 
@@ -527,6 +533,24 @@ check_artefact_files() {
 			{ b = $0; sub(/^.*\//, "", b); if (b in sev) print sev[b] "\t" b "\t" $0 "\t" lab[b] }
 		' "$WORK/name_iocs.tsv" "$ARTEFACT_FILES" | while IFS="$(printf '\t')" read -r severity _ f label; do
 			[ -z "${f:-}" ] && continue
+			if [ "$severity" = "SUSPECT" ]; then
+				# A legitimate file of this name exists in the wild, so grade by
+				# content rather than by name.
+				# Plain loop, no pipeline: `printf | grep -q` would leave printf
+				# with SIGPIPE and `set -o pipefail` would call that a failure.
+				allowed=0
+				while IFS= read -r allow_pat; do
+					[ -z "$allow_pat" ] && continue
+					case "$f" in *"$allow_pat"*) allowed=1; break ;; esac
+				done < "$ALLOW_LIST"
+				[ "$allowed" = 1 ] && continue
+				if grep -q -E -e "$CORROBORATION_REGEX" "$f" 2>/dev/null; then
+					add_finding "CRITICAL" "malicious-file" "$f" "$label — worm indicators present in the file"
+				else
+					add_finding "INFO" "malicious-file" "$f" "$label — no worm indicators in the file, legitimate files of this name exist; confirm its provenance"
+				fi
+				continue
+			fi
 			add_finding "$severity" "malicious-file" "$f" "$label"
 		done
 	fi
@@ -661,7 +685,7 @@ check_ide_persistence() {
 			add_finding "CRITICAL" "ide-persistence" "$f" 'Claude Code settings reference worm artefacts'
 		elif printf '%s' "$body" | grep -q '"hooks":'; then
 			if printf '%s' "$body" | grep -qE '"(SessionStart|PreToolUse|PostToolUse|UserPromptSubmit)"'; then
-				add_finding "MEDIUM" "ide-persistence" "$f" 'Claude Code settings define command hooks — review each command'
+				add_finding "INFO" "ide-persistence" "$f" 'Claude Code settings define command hooks — expected if you configured them, worth a read after any pull'
 			fi
 		fi
 	done
@@ -940,11 +964,6 @@ check_git() {
 				fi
 			done
 
-			# Uncommitted IDE config is a strong signal on a developer machine.
-			git -C "$repo" status --porcelain -- '.vscode' '.claude' 2>/dev/null | while IFS= read -r line; do
-				[ -z "$line" ] && continue
-				add_finding "INFO" "git-artefact" "$repo" "uncommitted change in IDE config: $line"
-			done
 		done
 	done
 }

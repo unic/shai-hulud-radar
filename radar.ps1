@@ -76,7 +76,7 @@ param(
 $ErrorActionPreference = 'Continue'
 $ProgressPreference = 'SilentlyContinue'
 
-$RadarVersion = '1.1.0'
+$RadarVersion = '1.2.0'
 $SelfDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $IocDir = if ($env:HULUD_IOC_DIR) { $env:HULUD_IOC_DIR } else { Join-Path $SelfDir 'iocs' }
 $GitSince = if ($env:HULUD_GIT_SINCE) { $env:HULUD_GIT_SINCE } else { '2026-07-01' }
@@ -222,6 +222,16 @@ foreach ($l in (Read-IocLines (Join-Path $IocDir 'packages-families.txt'))) {
 	if ($p.Count -eq 3) { $null = $IocFamilies.Add([PSCustomObject]@{ Pattern = $p[0].Trim(); Severity = $p[1]; Label = $p[2] }) }
 }
 
+$IocAllowlist = New-Object System.Collections.ArrayList
+foreach ($l in (Read-IocLines (Join-Path $IocDir 'allowlist.txt'))) {
+	$null = $IocAllowlist.Add(($l -split '\|', 2)[0].Trim())
+}
+
+# Corroboration for an ambiguous filename. Deliberately campaign-specific: a
+# legitimate file that happens to share a name with the payload will not contain
+# any of these. Keep in step with $CORROBORATION_REGEX in radar.sh.
+$CorroborationRegex = 'npm-cache\.com|0xE1f2395ee43e45A1556EC6438a88c31B83493103|eth-mainnet\.nodereal\.io|bun-v1\.3\.13|oven-sh/bun/releases|Here We Go Again|thebeautifulmarchoftime|thebeautifulsnadsoftime|math_init\.js|Math_Symbol\.js|registry\.npmjs\.org/-/npm/v1/tokens'
+
 $IocNetwork = New-Object System.Collections.ArrayList
 foreach ($l in (Read-IocLines (Join-Path $IocDir 'network.txt'))) {
 	$p = $l -split '\|', 4
@@ -308,7 +318,22 @@ function Test-ArtefactFiles {
 		$name = ($f -split '/')[-1]
 		if ($IocFileNames.ContainsKey($name)) {
 			$ioc = $IocFileNames[$name]
-			Add-Finding $ioc.Severity 'malicious-file' $f $ioc.Label
+			if ($ioc.Severity -eq 'SUSPECT') {
+				# A legitimate file of this name exists in the wild, so grade by
+				# content rather than by name.
+				$allowed = $false
+				foreach ($a in $IocAllowlist) { if ($a -and $f.Contains($a)) { $allowed = $true; break } }
+				if (-not $allowed) {
+					$body = Get-Content -LiteralPath $f -Raw -ErrorAction SilentlyContinue
+					if ($body -and $body -match $CorroborationRegex) {
+						Add-Finding 'CRITICAL' 'malicious-file' $f "$($ioc.Label) — worm indicators present in the file"
+					} else {
+						Add-Finding 'INFO' 'malicious-file' $f "$($ioc.Label) — no worm indicators in the file, legitimate files of this name exist; confirm its provenance"
+					}
+				}
+			} else {
+				Add-Finding $ioc.Severity 'malicious-file' $f $ioc.Label
+			}
 		}
 		foreach ($p in $IocFilePaths) {
 			if ($f.EndsWith('/' + $p.Pattern)) { Add-Finding $p.Severity 'malicious-file' $f $p.Label }
@@ -416,7 +441,7 @@ function Test-IdePersistence {
 			if ($body -match 'setup\.mjs|math_init|Math_Symbol|bun_environment|npm-cache\.com') {
 				Add-Finding 'CRITICAL' 'ide-persistence' $f 'Claude Code settings reference worm artefacts'
 			} elseif ($body -match '"hooks":' -and $body -match '"(SessionStart|PreToolUse|PostToolUse|UserPromptSubmit)"') {
-				Add-Finding 'MEDIUM' 'ide-persistence' $f 'Claude Code settings define command hooks — review each command'
+				Add-Finding 'INFO' 'ide-persistence' $f 'Claude Code settings define command hooks — expected if you configured them, worth a read after any pull'
 			}
 			continue
 		}
@@ -898,10 +923,6 @@ function Test-Git {
 				}
 			}
 
-			$status = & git -C $repo status --porcelain -- '.vscode' '.claude' 2>$null
-			foreach ($line in $status) {
-				if ($line) { Add-Finding 'INFO' 'git-artefact' $normRepo "uncommitted change in IDE config: $line" }
-			}
 		}
 	}
 }

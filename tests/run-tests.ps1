@@ -101,6 +101,29 @@ if ($r.counts.critical -eq 0 -and $r.counts.high -eq 0 -and $r.counts.medium -eq
 }
 
 Write-Output ''
+Write-Output '== 5c. real-world false positives stay quiet'
+# Both filenames exist legitimately in the npm ecosystem, which is why the
+# payload was named after them.
+$r = Invoke-Scan (Join-Path $Cases 'false-positives')
+if ($r.counts.critical -eq 0 -and $r.counts.high -eq 0 -and $r.counts.medium -eq 0) {
+	Ok 'Unicode Math_Symbol.js and motion setup.mjs: no critical, high or medium findings'
+} else {
+	Bad 'Unicode Math_Symbol.js and motion setup.mjs: no critical, high or medium findings' "got c=$($r.counts.critical) h=$($r.counts.high) m=$($r.counts.medium)"
+}
+if ($script:LastExit -eq 0) { Ok 'exit code 0 on the false-positive fixture' } else { Bad 'exit code 0 on the false-positive fixture' "got $($script:LastExit)" }
+if ($r.findings | Where-Object { $_.location -like '*regenerate-unicode-properties*' }) {
+	Bad 'allowlist drops the Unicode data file entirely' 'still reported'
+} else {
+	Ok 'allowlist drops the Unicode data file entirely'
+}
+Assert-Has $r 'malicious-file' 'no worm indicators in the file' 'an unallowlisted setup.mjs is reported at INFO, not HIGH'
+
+Write-Output ''
+Write-Output '== 5d. a SUSPECT name with worm content still escalates'
+$r = Invoke-Scan (Join-Path $Cases 'infected-2026-08')
+Assert-Has $r 'malicious-file' 'worm indicators present in the file' 'setup.mjs carrying worm indicators escalates to CRITICAL'
+
+Write-Output ''
 Write-Output '== 6. hash matching fires on an injected hash'
 $iocTmp = Join-Path ([System.IO.Path]::GetTempPath()) ('iocs-' + [System.Guid]::NewGuid().ToString('N'))
 Copy-Item -Recurse (Join-Path $Root 'iocs') $iocTmp

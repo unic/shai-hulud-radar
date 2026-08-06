@@ -1,0 +1,12 @@
+# Known-legitimate paths that collide with a worm artefact name.
+# Fields: path-substring|reason
+#
+# The 2026-08 payload was named after files that already exist across the npm
+# ecosystem, so a filename match alone cannot carry a severity. Entries here are
+# dropped outright; everything else with an ambiguous name is graded by content.
+# Match is a plain substring against the forward-slash path.
+
+regenerate-unicode-properties/General_Category/Math_Symbol.js|Unicode General_Category data file shipped by regenerate-unicode-properties, a @babel/preset-env dependency present in most JS projects
+unicode-properties/General_Category/Math_Symbol.js|Unicode General_Category data file
+/General_Category/Math_Symbol/|Unicode data directory in the unicode-* packages
+@unicode/unicode-|Unicode data packages ship General_Category/Math_Symbol files

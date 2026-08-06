@@ -124,6 +124,29 @@ assert_count high 0 "clean .asar: no high findings"
 assert_count medium 0 "clean .asar: no medium findings"
 
 echo
+echo "== 5c. real-world false positives stay quiet"
+# Both filenames exist legitimately in the npm ecosystem, which is why the
+# payload was named after them:
+#   regenerate-unicode-properties/General_Category/Math_Symbol.js  (Unicode data)
+#   motion-dom/dist/es/gestures/utils/setup.mjs                    (motion library)
+rc="$(scan "$CASES/false-positives" --no-git)"
+assert_count critical 0 "Unicode Math_Symbol.js and motion setup.mjs: no critical findings"
+assert_count high 0 "Unicode Math_Symbol.js and motion setup.mjs: no high findings"
+assert_count medium 0 "Unicode Math_Symbol.js and motion setup.mjs: no medium findings"
+if [ "$rc" = "0" ]; then ok "exit code 0 on the false-positive fixture"; else bad "exit code 0 on the false-positive fixture" "got $rc"; fi
+if grep -q 'regenerate-unicode-properties' "$WORK/out.json"; then
+	bad "allowlist drops the Unicode data file entirely" "still reported"
+else
+	ok "allowlist drops the Unicode data file entirely"
+fi
+assert_has malicious-file 'no worm indicators in the file' "an unallowlisted setup.mjs is reported at INFO, not HIGH"
+
+echo
+echo "== 5d. a SUSPECT name with worm content still escalates"
+rc="$(scan "$CASES/infected-2026-08" --no-git)"
+assert_has malicious-file 'worm indicators present in the file' "setup.mjs carrying worm indicators escalates to CRITICAL"
+
+echo
 echo "== 6. hash matching fires on an injected hash"
 IOC_TMP="$WORK/iocs"
 cp -R "$ROOT/iocs" "$IOC_TMP"

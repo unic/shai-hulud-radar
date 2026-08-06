@@ -98,7 +98,7 @@ Twelve checks, each reporting `CRITICAL`, `HIGH`, `MEDIUM` or `INFO`.
 
 | Check | Severity | What it finds |
 | --- | --- | --- |
-| `malicious-file` | CRITICAL–MEDIUM | `math_init.js`, `Math_Symbol.js`, `setup.mjs`, `bun_environment.js`, `setup_bun.js`, `actionsSecrets.json`, `format-results.txt`, anywhere including inside `node_modules` |
+| `malicious-file` | CRITICAL–INFO | `math_init.js`, `bun_environment.js`, `setup_bun.js`, `actionsSecrets.json`, `format-results.txt`, anywhere including inside `node_modules`. `Math_Symbol.js` and `setup.mjs` are graded by content, not by name — see below |
 | `hash-match` | CRITICAL | SHA-256 match against 14 known artefacts across all three waves |
 | `install-hook` | CRITICAL–MEDIUM | `"preinstall": "node setup.mjs"` exactly, plus any install hook that fetches or evaluates code |
 | `ide-persistence` | CRITICAL–MEDIUM | `.vscode/tasks.json` with `runOn: folderOpen`, `.claude/settings.json` command hooks, and any IDE or coding-agent config referencing worm artefacts — `.claude`, `.vscode`, `.cursor`, `.idea`, `.archon`, `.windsurf`, `.continue`, `.gemini`, `.aider`, `.roo`, `.cline`, `.kilocode`, `.opencode` |
@@ -107,11 +107,35 @@ Twelve checks, each reporting `CRITICAL`, `HIGH`, `MEDIUM` or `INFO`.
 | `signature` | CRITICAL–INFO | 30 content signatures: campaign markers, `npm-cache[.]com`, the Ethereum contract, the pinned Bun release, IMDS and Vault harvesting |
 | `compromised-version` | HIGH | Exact `name@version` matches in `package.json`, `package-lock.json`, `npm-shrinkwrap.json`, `pnpm-lock.yaml`, `yarn.lock` (v1 and Berry), `bun.lock`, `bun.lockb`, `go.mod` and `go.sum` |
 | `affected-family` | MEDIUM–INFO | Dependencies in a scope the worm republished, where the exact version is unconfirmed |
-| `git-artefact` | CRITICAL–INFO | Worm branch names, commits authored as `claude@users.noreply.github.com` with subject `chore: update config`, uncommitted IDE config changes |
+| `git-artefact` | CRITICAL–HIGH | Worm branch names, and commits authored as `claude@users.noreply.github.com` with subject `chore: update config` |
 | `package-cache` | MEDIUM | A compromised tarball in the npm, pnpm, yarn or bun cache — proof a bad version was downloaded here at some point |
 | `host-*` | CRITICAL–INFO | Run lock `/tmp/tmp.dpkg_*.lock`, live processes running the payload, payloads outside project trees, Bun binaries in temp, cron/systemd/launchd/Scheduled Tasks/registry Run keys, user-level IDE config, live connections to network IoCs |
 | `credential-exposure` | INFO | Which credentials on this host a preinstall script could read — the rotation list once a hit is confirmed |
 | `context` | INFO | Whether the scan ran in a container or in CI, which changes what a hit means |
+
+### Why a filename is not a verdict
+
+The payload was named after files that already exist across the npm ecosystem.
+A scan of 677,692 files across 15 real projects found:
+
+| Path | What it actually is | In |
+| --- | --- | --- |
+| `regenerate-unicode-properties/General_Category/Math_Symbol.js` | Unicode General_Category data, pulled in by `@babel/preset-env` | 4 of 15 projects |
+| `motion-dom/dist/es/gestures/utils/setup.mjs` | A real module in the `motion` library | 1 of 15 |
+
+Both are almost certainly deliberate camouflage. So those two names carry the
+`SUSPECT` tier in `iocs/files.txt`, and the file is graded by content instead:
+
+```
+SUSPECT filename
+   ├── path in iocs/allowlist.txt          → dropped, no finding
+   ├── campaign indicators in the content  → CRITICAL
+   └── otherwise                           → INFO, "confirm its provenance"
+```
+
+The hash check runs independently of all this, so a payload renamed to something
+innocuous is still reported at CRITICAL. `math_init.js` keeps its CRITICAL on the
+name alone — it has no natural collisions.
 
 ### Desktop apps and the Bun question
 
@@ -233,6 +257,7 @@ republishes packages faster than any list is curated.
 | `files.txt` | Malicious filenames and path suffixes |
 | `strings.txt` | Content signatures |
 | `network.txt` | Domains and IPs, also usable as a firewall blocklist |
+| `allowlist.txt` | Known-legitimate paths that collide with an artefact name |
 | `feeds.txt` | Upstream lists merged by `--update` |
 | `manifest.txt` | IoC set version and sources |
 
@@ -309,10 +334,10 @@ Verified on:
 
 | Platform | Suite | Result |
 | --- | --- | --- |
-| bash 5.2 on Alpine, BusyBox userland | `run-tests.sh` | 43/43 |
-| bash 5.x on Debian 12, GNU coreutils | `run-tests.sh` | 43/43 |
-| bash 3.2, the macOS system version | `run-tests.sh` | 43/43 |
-| PowerShell 7.4 on Ubuntu 22.04 arm64 | `run-tests.ps1` | 44/44, including engine parity |
+| bash 5.2 on Alpine, BusyBox userland | `run-tests.sh` | 50/50 |
+| bash 5.x on Debian 12, GNU coreutils | `run-tests.sh` | 50/50 |
+| bash 3.2, the macOS system version | `run-tests.sh` | 50/50 |
+| PowerShell 7.4 on Ubuntu 22.04 arm64 | `run-tests.ps1` | 49/49, including engine parity |
 
 Fixtures live in `test-cases/`. They are inert samples: no real payload, no real
 obfuscated code, no network calls. The malicious hashes in `iocs/hashes.txt` are
@@ -338,7 +363,10 @@ Stated plainly, because a security tool that oversells itself is worse than none
 - **The package list is incomplete by construction.** ~868 packages were hit;
   the shipped list holds the confirmed subset. Run `--update`.
 - **Detection is artefact-based.** A repacked payload with new filenames and a
-  new hash evades `malicious-file` and `hash-match`. The behavioural checks
+  new hash evades `malicious-file` and `hash-match`.
+- **A `SUSPECT` name with no campaign indicators is reported at INFO.** A payload
+  that shares a name with a legitimate file *and* avoids every content signature
+  would be missed by the name check. The hash check is the backstop. The behavioural checks
   (`install-hook`, `ide-persistence`, `signature`) are the durable ones.
 - **`--host` network checks are shallow.** They read the local connection table
   and grep shell history. They do not inspect DNS caches or capture traffic.

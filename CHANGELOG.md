@@ -4,6 +4,46 @@ All notable changes to Shai-Hulud Radar are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-08-06
+
+Precision pass driven by a scan of 677,692 files across 15 real projects. That
+run produced 74 findings, of which **every** critical and high one was a false
+positive, and 57 of the rest were pure noise. Both problems are fixed.
+
+### Added
+
+- **`SUSPECT` severity tier** in `iocs/files.txt`. A filename that also exists
+  legitimately no longer carries a severity on its own: the file is graded by
+  content. Worm indicators inside → CRITICAL, otherwise INFO with a note that
+  legitimate files of that name exist. The hash check runs independently, so a
+  renamed-but-byte-identical payload is still caught at CRITICAL.
+- **`iocs/allowlist.txt`** — known-legitimate paths that collide with a worm
+  artefact name are dropped outright. Data-driven, so a team can extend it
+  without touching either engine.
+- Fixtures in `test-cases/false-positives/` reproducing both real collisions,
+  with assertions that the scan stays silent and exits 0.
+
+### Changed
+
+- `Math_Symbol.js` and `setup.mjs` are now `SUSPECT` rather than CRITICAL and
+  HIGH. The payload was named after files that already exist across the npm
+  ecosystem, which is very likely deliberate camouflage:
+  - `regenerate-unicode-properties/General_Category/Math_Symbol.js` is Unicode
+    General_Category data. It arrives via `@babel/preset-env`, so it sits in
+    most JavaScript projects — it appeared in 4 of 15 projects scanned.
+  - `motion-dom/dist/es/gestures/utils/setup.mjs` is a real module in the
+    `motion` library.
+  `math_init.js` stays CRITICAL on the name alone: it has no natural collisions.
+- Claude Code settings that define command hooks dropped from MEDIUM to INFO.
+  Hooks are near-universal among Claude Code users, and the content checks
+  already report anything malicious inside them.
+
+### Removed
+
+- The `git-artefact` check for uncommitted `.vscode` and `.claude` changes. It
+  produced 57 of 74 findings on a real machine and carries no signal of its own —
+  `ide-persistence` already reports the content that matters.
+
 ## [1.1.0] - 2026-08-06
 
 ### Added
