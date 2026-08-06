@@ -359,6 +359,20 @@ else
 fi
 
 echo
+echo "== 9e. the package-cache finding names the tarball"
+# A cache index file is named after a content hash, so a finding that reports only
+# its path is unactionable: you cannot tell which package or version. This check
+# was also unreachable from any fixture until HULUD_NPM_CACHE existed, and it did
+# not run under --host-only at all.
+HULUD_NPM_CACHE="$CASES/npm-cache" bash "$RADAR" --host-only --json --no-colour > "$WORK/out.json" 2>"$WORK/stderr.txt"
+assert_has package-cache 'keyv-6.0.0.tgz' "the finding names the compromised tarball, not just the cache path"
+if [ -s "$WORK/stderr.txt" ]; then
+	bad "the cache check writes nothing to stderr" "$(head -2 "$WORK/stderr.txt")"
+else
+	ok "the cache check writes nothing to stderr"
+fi
+
+echo
 echo "== 10. SARIF output is well formed"
 bash "$RADAR" --sarif --no-colour --no-git "$CASES/infected-2026-08" > "$WORK/out.sarif" 2>/dev/null
 if grep -q '"version": "2.1.0"' "$WORK/out.sarif" && grep -q '"ruleId"' "$WORK/out.sarif"; then

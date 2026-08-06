@@ -87,7 +87,7 @@ param(
 $ErrorActionPreference = 'Continue'
 $ProgressPreference = 'SilentlyContinue'
 
-$RadarVersion = '1.7.3'
+$RadarVersion = '1.8.0'
 $SelfDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $IocDir = if ($env:HULUD_IOC_DIR) { $env:HULUD_IOC_DIR } else { Join-Path $SelfDir 'iocs' }
 $GitSince = if ($env:HULUD_GIT_SINCE) { $env:HULUD_GIT_SINCE } else { '2026-07-01' }
@@ -1257,18 +1257,28 @@ function Test-Caches {
 		(Join-Path $userHome '.cache/npm/_cacache/index-v5')
 	)
 	if ($env:LOCALAPPDATA) { $npmIndexes += (Join-Path $env:LOCALAPPDATA 'npm-cache\_cacache\index-v5') }
+	# HULUD_NPM_CACHE overrides the search, so this check is reachable from a
+	# fixture. Hardcoded paths made it the one check no test could exercise.
+	if ($env:HULUD_NPM_CACHE) { $npmIndexes = @((Join-Path $env:HULUD_NPM_CACHE 'index-v5')) + $npmIndexes }
 	foreach ($d in $npmIndexes) {
 		if (-not (Test-Path -LiteralPath $d)) { continue }
 		Get-ChildItem -LiteralPath $d -Recurse -Force -File -ErrorAction SilentlyContinue | ForEach-Object {
 			if ($reported -ge 20) { return }
 			$c = Get-Content -LiteralPath $_.FullName -Raw -ErrorAction SilentlyContinue
 			if (-not $c) { return }
+			# Name the tarball. A cache index file is named after a content hash, so
+			# reporting only its path leaves the reader with nothing to act on — they
+			# cannot tell which package, which version, or whether to care.
+			$matched = New-Object System.Collections.ArrayList
 			foreach ($frag in $fragments) {
 				if ($c.Contains($frag)) {
-					Add-Finding 'MEDIUM' 'package-cache' (Get-NormalisedPath $_.FullName) 'npm cache index references a compromised tarball — a compromised version was downloaded on this machine at some point'
-					$reported++
-					break
+					if ($matched.Count -lt 3) { $null = $matched.Add($frag) }
 				}
+			}
+			if ($matched.Count -gt 0) {
+				Add-Finding 'MEDIUM' 'package-cache' (Get-NormalisedPath $_.FullName) `
+					"npm cache index references $($matched -join ' ') — that version was downloaded on this machine at some point; run -Verify to confirm it is still flagged"
+				$reported++
 			}
 		}
 	}
@@ -1593,12 +1603,13 @@ if (-not $HostOnly) {
 	Start-Phase 'signatures';      Test-Strings
 	Start-Phase 'packages';        Test-Packages
 	Start-Phase 'git';             Test-Git
-	if ($HostChecks) { Start-Phase 'package-caches'; Test-Caches }
 	Stop-Phase
 }
 
 if ($HostChecks -or $HostOnly) {
 	if ($HostOnly) { Start-Phase 'app-bundles'; Test-AppBundles }
+	# A package cache is host state, so it belongs to both -Host and -HostOnly.
+	Start-Phase 'package-caches'; Test-Caches
 	Start-Phase 'host-posture'; Test-HostPosture
 	Stop-Phase
 }

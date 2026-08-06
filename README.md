@@ -115,6 +115,7 @@ Exit codes: `0` clean, `1` findings at or above `--fail-on`, `2` usage error,
 | `HULUD_MAX_IOC_AGE_DAYS` | Staleness threshold for the merged package list. Default 7 |
 | `HULUD_GIT_SINCE` | Widen the git history window. Default `2026-07-01` |
 | `HULUD_TIMING` | Set to `1` for the effect of `--timing` / `-Timing` |
+| `HULUD_NPM_CACHE` | Search this npm cache instead of the default locations. Makes the cache check testable |
 | `HULUD_PS_COMMAND` | Process-lister to use instead of `ps`. Needed on a host without procps, and used by the suites to inject a known process list |
 | `NO_COLOR` | Honoured, same as `--no-colour` |
 
@@ -414,7 +415,7 @@ The JSON shape:
 ```json
 {
   "tool": "shai-hulud-radar",
-  "version": "1.7.3",
+  "version": "1.8.0",
   "ioc_set": "2026.08.06-5",
   "host": "build-agent-04",
   "targets": ["/scan"],

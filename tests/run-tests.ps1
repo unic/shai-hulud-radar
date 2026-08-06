@@ -329,6 +329,17 @@ if ([string]::IsNullOrWhiteSpace($errText)) {
 }
 
 Write-Output ''
+Write-Output '== 9e. the package-cache finding names the tarball'
+# A cache index file is named after a content hash, so a finding that reports only
+# its path is unactionable. This check was also unreachable from any fixture until
+# HULUD_NPM_CACHE existed, and it did not run under -HostOnly at all.
+$env:HULUD_NPM_CACHE = (Join-Path $Cases 'npm-cache')
+$out = & pwsh -NoProfile -File $Radar -HostOnly -Json 2>$null
+Remove-Item Env:\HULUD_NPM_CACHE
+try { $r = ($out -join "`n") | ConvertFrom-Json } catch { $r = $null }
+Assert-Has $r 'package-cache' 'keyv-6.0.0.tgz' 'the finding names the compromised tarball, not just the cache path'
+
+Write-Output ''
 Write-Output '== 10. SARIF output is well formed'
 $out = & pwsh -NoProfile -File $Radar -Sarif -NoGit (Join-Path $Cases 'infected-2026-08') 2>$null
 try { $sr = ($out -join "`n") | ConvertFrom-Json } catch { $sr = $null }

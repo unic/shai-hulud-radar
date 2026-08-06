@@ -4,6 +4,30 @@ All notable changes to Shai-Hulud Radar are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.0] - 2026-08-06
+
+The `package-cache` finding survived every scan of this session as the one result
+nobody could act on. Two defects were hiding behind that.
+
+### Fixed
+
+- **The finding now names the tarball.** A `_cacache/index-v5` file is named after
+  a content hash, so reporting only its path told the reader nothing: not which
+  package, not which version, not whether to care. It now reads
+  `npm cache index references keyv-6.0.0.tgz`, and points at `--verify` for the
+  follow-up.
+- **`--host-only` skipped the cache check entirely.** The call hung off the
+  project-scan branch, so the mode meant for auditing a machine omitted a piece of
+  that machine's state. A package cache belongs to both `--host` and `--host-only`.
+
+### Added
+
+- **`HULUD_NPM_CACHE`** overrides the npm cache location. The cache paths were
+  hardcoded, which made this the only check no fixture could reach — and, not
+  coincidentally, the one whose message went unexamined for eight releases. There
+  is now a fixture at `test-cases/npm-cache/` and an assertion that the tarball is
+  named, in both suites.
+
 ## [1.7.3] - 2026-08-06
 
 ### Fixed

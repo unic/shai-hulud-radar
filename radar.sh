@@ -22,7 +22,7 @@
 
 set -uo pipefail
 
-VERSION="1.7.3"
+VERSION="1.8.0"
 
 # ---------------------------------------------------------------------------
 # Locate self and the IoC set
@@ -1384,12 +1384,22 @@ check_caches() {
 	# Grepping the whole cache cost 34 minutes of CPU once --update grew the
 	# pattern list to 5,641 entries. Restricted to the index it takes 0.2s.
 	local d
-	for d in "${NPM_CONFIG_CACHE:-$HOME/.npm}/_cacache" "$HOME/.cache/npm/_cacache" \
+	# HULUD_NPM_CACHE overrides the search, so this check is reachable from a
+	# fixture. Hardcoded paths made it the one check no test could exercise, and it
+	# was also the one whose message turned out to be unactionable.
+	for d in "${HULUD_NPM_CACHE:-}" "${NPM_CONFIG_CACHE:-$HOME/.npm}/_cacache" "$HOME/.cache/npm/_cacache" \
 	         "${LOCALAPPDATA:-}/npm-cache/_cacache"; do
+		[ -n "$d" ] || continue
 		[ -d "$d/index-v5" ] || continue
 		grep -r -l -F -f "$WORK/tgz_patterns.txt" "$d/index-v5" 2>/dev/null | head -20 | while IFS= read -r hit; do
 			[ -z "$hit" ] && continue
-			add_finding "MEDIUM" "package-cache" "$hit" "npm cache index references a compromised tarball — a compromised version was downloaded on this machine at some point"
+			# Name the tarball. A cache index file is named after a content hash, so
+			# reporting only its path leaves the reader with nothing to act on — they
+			# cannot tell which package, which version, or whether to care.
+			tgz="$(grep -o -F -f "$WORK/tgz_patterns.txt" "$hit" 2>/dev/null | sort -u | head -3 | tr '\n' ' ')"
+			tgz="${tgz% }"
+			add_finding "MEDIUM" "package-cache" "$hit" \
+				"npm cache index references ${tgz:-a compromised tarball} — that version was downloaded on this machine at some point; run --verify to confirm it is still flagged"
 		done
 	done
 
@@ -1716,7 +1726,6 @@ if [ "${DO_HOST_ONLY:-0}" != 1 ]; then
 	phase_begin "signatures";       check_strings
 	phase_begin "packages";         check_packages
 	phase_begin "git";              check_git
-	if [ "$DO_HOST" = 1 ]; then phase_begin "package-caches"; check_caches; fi
 	phase_end
 fi
 
@@ -1724,6 +1733,11 @@ if [ "${DO_HOST_ONLY:-0}" = 1 ]; then
 	# Installed applications are part of host posture, not of a project scan.
 	phase_begin "app-bundles"; check_app_bundles
 fi
+
+# A package cache is host state, so it belongs to both --host and --host-only. It
+# used to hang off the project-scan branch, which meant --host-only silently
+# skipped it — the check nothing could test was also the check that did not run.
+if [ "$DO_HOST" = 1 ]; then phase_begin "package-caches"; check_caches; fi
 
 if [ "$DO_HOST" = 1 ]; then phase_begin "host-posture"; check_host; fi
 phase_end
