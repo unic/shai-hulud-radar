@@ -64,6 +64,7 @@ Assert-Has $r 'compromised-version' 'keyv@6.0.0' 'keyv 6.0.0 flagged from the lo
 Assert-Has $r 'compromised-version' 'flat-cache@6.1.24' 'flat-cache 6.1.24 flagged'
 Assert-Has $r 'compromised-version' 'file-entry-cache@11.1.6' 'file-entry-cache 11.1.6 flagged from the lockfile only'
 Assert-Has $r 'compromised-version' 'jaredwray/keyv' 'compromised Go module flagged from go.mod'
+Assert-Has $r 'ide-persistence' 'coding-agent config' 'Archon agent workflow referencing the payload detected'
 if ($script:LastExit -eq 1) { Ok 'exit code 1 on an infected project' } else { Bad 'exit code 1 on an infected project' "got $($script:LastExit)" }
 
 Write-Output ''
@@ -83,6 +84,21 @@ foreach ($v in $variants.Keys) {
 }
 $r = Invoke-Scan (Join-Path $Cases 'lockfile-variants/pnpm')
 Assert-Has $r 'affected-family' '@onereach/sdk' 'pnpm lockfile: @onereach scope flagged as an affected family'
+
+Write-Output ''
+Write-Output '== 5b. application bundles'
+$r = Invoke-Scan (Join-Path $Cases 'app-bundles/infected')
+Assert-Has $r 'app-bundle' 'packs a worm payload' 'infected .asar: packed payload detected without unpacking'
+Assert-Has $r 'app-bundle' 'node_modules/keyv' 'infected .asar: affected family shipped in the bundle'
+Assert-Has $r 'app-bundle' 'npm-cache' 'infected .asar: C2 domain in bundled code'
+Assert-Has $r 'malicious-file' 'math_init.js' 'app.asar.unpacked payload detected as a plain file'
+
+$r = Invoke-Scan (Join-Path $Cases 'app-bundles/clean')
+if ($r.counts.critical -eq 0 -and $r.counts.high -eq 0 -and $r.counts.medium -eq 0) {
+	Ok 'clean .asar: no critical, high or medium findings'
+} else {
+	Bad 'clean .asar: no critical, high or medium findings' "got c=$($r.counts.critical) h=$($r.counts.high) m=$($r.counts.medium)"
+}
 
 Write-Output ''
 Write-Output '== 6. hash matching fires on an injected hash'

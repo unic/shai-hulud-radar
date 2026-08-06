@@ -22,7 +22,7 @@
 
 set -uo pipefail
 
-VERSION="1.0.0"
+VERSION="1.1.0"
 
 # ---------------------------------------------------------------------------
 # Locate self and the IoC set
@@ -58,6 +58,7 @@ OUTPUT="text"
 QUIET=0
 FAIL_ON="HIGH"
 MAX_FILE_KB=8192
+MAX_BUNDLE_MB=512
 DO_UPDATE=0
 NO_COLOUR=0
 # The 2026-08 campaign starts on 2026-08-04. Widen this to audit older history.
@@ -103,6 +104,8 @@ OPTIONS
                       LEVEL is CRITICAL, HIGH, MEDIUM, INFO or NEVER.
                       Default: HIGH.
   --max-file-kb N     Skip files larger than N kilobytes. Default: ${MAX_FILE_KB}.
+  --max-bundle-mb N   Skip application bundles larger than N megabytes.
+                      Default: ${MAX_BUNDLE_MB}.
   --quiet             Print the summary only.
   --no-colour         Disable ANSI colour.
   --update            Merge the upstream package feeds from iocs/feeds.txt into
@@ -151,6 +154,11 @@ while [ $# -gt 0 ]; do
 			shift; MAX_FILE_KB="${1:-}"
 			case "$MAX_FILE_KB" in
 				''|*[!0-9]*) echo "ERROR: --max-file-kb takes a number" >&2; exit 2 ;;
+			esac ;;
+		--max-bundle-mb)
+			shift; MAX_BUNDLE_MB="${1:-}"
+			case "$MAX_BUNDLE_MB" in
+				''|*[!0-9]*) echo "ERROR: --max-bundle-mb takes a number" >&2; exit 2 ;;
 			esac ;;
 		--version) echo "radar.sh ${VERSION}"; ioc_v="$(grep '^ioc_set_version|' "$IOC_DIR/manifest.txt" 2>/dev/null | cut -d'|' -f2)"; echo "ioc set  ${ioc_v:-unknown}"; exit 0 ;;
 		-h|--help) usage; exit 0 ;;
@@ -444,6 +452,18 @@ parse_go_mod() {
 
 PRUNE_SRC='-name node_modules -o -name .git -o -name .hg -o -name dist -o -name build -o -name .next -o -name .nuxt -o -name .turbo -o -name coverage -o -name vendor -o -name .venv -o -name venv -o -name target'
 
+# IDE and coding-agent config directories. Each one is an auto-run surface: the
+# host tool reads the directory and executes what it finds, with no npm install
+# involved. Keep this list and AGENT_DIR_REGEX in step.
+AGENT_DIR_PREDICATE="-name .claude -o -name .vscode -o -name .cursor -o -name .idea \
+	-o -name .archon -o -name .windsurf -o -name .continue -o -name .gemini \
+	-o -name .aider -o -name .roo -o -name .cline -o -name .kilocode -o -name .opencode"
+AGENT_DIR_REGEX='\.(claude|vscode|cursor|idea|archon|windsurf|continue|gemini|aider|roo|cline|kilocode|opencode)/'
+
+# Package families to look for inside application bundles. Keep in step with
+# $AffectedFamiliesInBundle in radar.ps1.
+BUNDLE_FAMILIES='keyv flat-cache file-entry-cache cacheable cacheable-request cache-manager ecto'
+
 ARTEFACT_FILES="$WORK/artefacts.txt"   # includes node_modules
 SOURCE_FILES="$WORK/sources.txt"       # excludes node_modules
 MANIFESTS="$WORK/manifests.txt"
@@ -465,12 +485,15 @@ discover() {
 			-name 'package.json' -o -name 'package-lock.json' -o -name 'npm-shrinkwrap.json' -o \
 			-name 'pnpm-lock.yaml' -o -name 'yarn.lock' -o -name 'bun.lock' -o -name 'bun.lockb' -o \
 			-name 'go.mod' -o \
-			-name 'tasks.json' -o -name 'settings.json' -o -name 'launch.json' -o -name 'mcp.json' \
+			-name 'tasks.json' -o -name 'settings.json' -o -name 'launch.json' -o -name 'mcp.json' -o \
+			-name '*.asar' \
 		\) -print 2>/dev/null >> "$ARTEFACT_FILES"
 
-	# Everything under .claude, .vscode, .cursor, .idea and .github/workflows.
+	# Everything under an IDE or agent config directory, plus .github/workflows.
+	# Every directory here is an auto-run surface: the tool reads it and executes
+	# what it finds, which is exactly how the 2026-08 wave persists.
 	find "$root" \( -name .git -o -name node_modules \) -prune -o \
-		-type d \( -name '.claude' -o -name '.vscode' -o -name '.cursor' -o -name '.github' \) -print 2>/dev/null \
+		-type d \( $AGENT_DIR_PREDICATE -o -name '.github' \) -print 2>/dev/null \
 		| while IFS= read -r d; do
 			find "$d" -type f -size -"${MAX_FILE_KB}"k -print 2>/dev/null
 		done >> "$ARTEFACT_FILES"
@@ -643,13 +666,105 @@ check_ide_persistence() {
 		fi
 	done
 
-	# 4c. Any other auto-run surface referencing the artefacts.
-	grep -E '/\.(cursor|vscode|idea|claude)/' "$ARTEFACT_FILES" 2>/dev/null | while IFS= read -r f; do
+	# 4c. Any other IDE or coding-agent auto-run surface referencing the
+	# artefacts: .archon/workflows, .cursor/rules, .continue, .gemini and so on.
+	# These run on agent invocation, so a committed reference is live code.
+	grep -E "/$AGENT_DIR_REGEX" "$ARTEFACT_FILES" 2>/dev/null | while IFS= read -r f; do
 		[ -f "$f" ] || continue
 		case "$f" in */tasks.json|*/settings.json|*/settings.local.json) continue ;; esac
 		grep -qE 'setup\.mjs|math_init|Math_Symbol|bun_environment|npm-cache\.com' "$f" 2>/dev/null && \
-			add_finding "HIGH" "ide-persistence" "$f" 'IDE or agent config references worm artefacts'
+			add_finding "HIGH" "ide-persistence" "$f" 'IDE or coding-agent config references worm artefacts — this runs when the tool loads the directory'
 	done
+}
+
+# ---------------------------------------------------------------------------
+# Check 4d — application bundles: Electron .asar, Tauri and packaged apps
+# ---------------------------------------------------------------------------
+#
+# A desktop app built from an infected tree can carry the payload inside its
+# bundle. The dropper is never imported, so a bundler normally leaves it out,
+# but Electron builds that pack node_modules verbatim ship it whole. It does not
+# execute on the user's machine unless the app installs packages at runtime, so
+# a hit here is reported as a supply-chain contamination of the artefact rather
+# than as a live infection.
+#
+# The archive is searched in place. An .asar is a JSON directory listing
+# followed by concatenated file bodies, so every packed path is present as plain
+# text and `grep -a` finds both filenames and code without unpacking anything.
+
+check_app_bundles() {
+	local bundles="$WORK/bundles.txt"
+	: > "$bundles"
+
+	grep -E '\.asar$' "$ARTEFACT_FILES" 2>/dev/null >> "$bundles"
+
+	if [ "$DO_HOST" = 1 ]; then
+		local d
+		for d in /Applications "$HOME/Applications" /opt /usr/lib /usr/share \
+		         "$HOME/AppData/Local/Programs" "/c/Program Files" "/c/Program Files (x86)"; do
+			[ -d "$d" ] || continue
+			find "$d" -maxdepth 6 -type f -name '*.asar' -print 2>/dev/null >> "$bundles"
+		done
+	fi
+
+	sort -u "$bundles" > "$bundles.s" && mv "$bundles.s" "$bundles"
+	if [ ! -s "$bundles" ]; then
+		return 0
+	fi
+
+	note "inspecting $(wc -l < "$bundles" | tr -d ' ') application bundle(s)"
+	CHECKS_RUN=$((CHECKS_RUN + 1))
+
+	local b mb regex severity label
+	while IFS= read -r b; do
+		[ -f "$b" ] || continue
+		mb="$(du -m "$b" 2>/dev/null | awk '{print $1}')"
+		if [ -n "$mb" ] && [ "$mb" -gt "$MAX_BUNDLE_MB" ]; then
+			skip_check "app-bundle $b (${mb}MB over --max-bundle-mb $MAX_BUNDLE_MB)"
+			continue
+		fi
+
+		# Packed dropper or payload: the archive shipped the malware.
+		if grep -a -q -E 'math_init\.js|Math_Symbol\.js|bun_environment\.js' "$b" 2>/dev/null; then
+			add_finding "CRITICAL" "app-bundle" "$b" 'application bundle packs a worm payload — the build tree that produced this app was infected'
+		elif grep -a -q -E 'node_modules/setup\.mjs|/setup\.mjs"' "$b" 2>/dev/null; then
+			add_finding "HIGH" "app-bundle" "$b" 'application bundle packs the setup.mjs dropper'
+		fi
+
+		# Content signatures inside the bundled code.
+		while IFS='|' read -r regex severity label; do
+			[ -z "${regex:-}" ] && continue
+			case "$severity" in INFO) continue ;; esac   # too noisy inside minified bundles
+			grep -a -q -E -e "$regex" "$b" 2>/dev/null && \
+				add_finding "$severity" "app-bundle" "$b" "bundled code matches: $label"
+		done < "$STR_LIST"
+
+		# An affected package family shipped inside the bundle. Not proof of
+		# infection: it says the app depends on a family the worm republished,
+		# so the build needs its resolved version checked.
+		#
+		# Two forms are matched. An .asar header nests directories, so the packed
+		# path never appears as "node_modules/keyv" — the name shows up as a JSON
+		# key next to "files". Bundled require() strings use the path form.
+		local fam
+		for fam in $BUNDLE_FAMILIES; do
+			grep -a -q -E -e "node_modules/$fam" -e "\"$fam\"[[:space:]]*:[[:space:]]*\{[[:space:]]*\"files\"" "$b" 2>/dev/null && \
+				add_finding "MEDIUM" "app-bundle" "$b" "bundle ships node_modules/$fam — verify the version the build resolved against iocs/packages.txt"
+		done
+	done < "$bundles"
+
+	# Electron leaves native and excluded modules unpacked next to the archive,
+	# and some apps ship a plain node_modules tree. Those are ordinary files.
+	if [ "$DO_HOST" = 1 ]; then
+		for d in /Applications "$HOME/Applications" /opt "$HOME/AppData/Local/Programs"; do
+			[ -d "$d" ] || continue
+			find "$d" -maxdepth 8 -type f \
+				\( -name 'math_init.js' -o -name 'Math_Symbol.js' -o -name 'bun_environment.js' \) \
+				-print 2>/dev/null | while IFS= read -r f; do
+					add_finding "CRITICAL" "app-bundle" "$f" 'worm payload inside an installed application'
+				done
+		done
+	fi
 }
 
 # ---------------------------------------------------------------------------
@@ -692,6 +807,7 @@ check_strings() {
 	CHECKS_RUN=$((CHECKS_RUN + 1))
 	local regex severity label f
 	cat "$SOURCE_FILES" "$ARTEFACT_FILES" 2>/dev/null | sort -u \
+		| grep -v -e '\.asar$' \
 		| grep -v -e "^$IOC_DIR/" -e "^$SELF_DIR/radar\." -e "^$SELF_DIR/README\.md" -e "^$SELF_DIR/CHANGELOG\.md" \
 		> "$WORK/text_targets.txt"
 	[ -s "$WORK/text_targets.txt" ] || return 0
@@ -1112,11 +1228,17 @@ if [ "${DO_HOST_ONLY:-0}" != 1 ]; then
 	check_hashes
 	check_install_hooks
 	check_ide_persistence
+	check_app_bundles
 	check_workflows
 	check_strings
 	check_packages
 	check_git
 	[ "$DO_HOST" = 1 ] && check_caches
+fi
+
+if [ "${DO_HOST_ONLY:-0}" = 1 ]; then
+	# Installed applications are part of host posture, not of a project scan.
+	check_app_bundles
 fi
 
 [ "$DO_HOST" = 1 ] && check_host

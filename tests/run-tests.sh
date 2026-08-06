@@ -29,8 +29,13 @@ scan() {
 }
 
 # assert_has CHECK DETAIL_SUBSTRING DESCRIPTION
+# Both must appear in the SAME finding object. Each finding is one JSON line.
+# One awk pass, no pipeline: `grep | grep -q` exits early, the upstream grep
+# takes SIGPIPE, and `set -o pipefail` then reports a false failure.
 assert_has() {
-	if grep -q "\"check\": \"$1\"" "$WORK/out.json" && grep -q -- "$2" "$WORK/out.json"; then
+	if awk -v c="\"check\": \"$1\"" -v s="$2" \
+		'index($0, c) > 0 && index($0, s) > 0 { found = 1 } END { exit !found }' \
+		"$WORK/out.json"; then
 		ok "$3"
 	else
 		bad "$3" "expected check=$1 containing '$2'"
@@ -79,6 +84,7 @@ assert_has compromised-version 'keyv@6.0.0'                      "keyv 6.0.0 fla
 assert_has compromised-version 'flat-cache@6.1.24'               "flat-cache 6.1.24 flagged"
 assert_has compromised-version 'file-entry-cache@11.1.6'         "file-entry-cache 11.1.6 flagged from the lockfile only"
 assert_has compromised-version 'jaredwray/keyv'                  "compromised Go module flagged from go.mod"
+assert_has ide-persistence   'coding-agent config'                "Archon agent workflow referencing the payload detected"
 if [ "$rc" = "1" ]; then ok "exit code 1 on an infected project"; else bad "exit code 1 on an infected project" "got $rc"; fi
 
 echo
@@ -103,6 +109,19 @@ for variant in pnpm yarn-v1 yarn-berry bun; do
 done
 rc="$(scan "$CASES/lockfile-variants/pnpm" --no-git)"
 assert_has affected-family '@onereach/sdk' "pnpm lockfile: @onereach scope flagged as an affected family"
+
+echo
+echo "== 5b. application bundles"
+rc="$(scan "$CASES/app-bundles/infected" --no-git)"
+assert_has app-bundle    'packs a worm payload'        "infected .asar: packed payload detected without unpacking"
+assert_has app-bundle    'node_modules/keyv'           "infected .asar: affected family shipped in the bundle"
+assert_has app-bundle    'npm-cache'                   "infected .asar: C2 domain in bundled code"
+assert_has malicious-file 'math_init.js'               "app.asar.unpacked payload detected as a plain file"
+
+rc="$(scan "$CASES/app-bundles/clean" --no-git)"
+assert_count critical 0 "clean .asar: no critical findings"
+assert_count high 0 "clean .asar: no high findings"
+assert_count medium 0 "clean .asar: no medium findings"
 
 echo
 echo "== 6. hash matching fires on an injected hash"

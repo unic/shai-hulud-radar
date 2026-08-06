@@ -94,14 +94,15 @@ the attacker's RSA public key and publishes it to a public GitHub repository.
 
 ## What it checks
 
-Ten checks, each reporting `CRITICAL`, `HIGH`, `MEDIUM` or `INFO`.
+Twelve checks, each reporting `CRITICAL`, `HIGH`, `MEDIUM` or `INFO`.
 
 | Check | Severity | What it finds |
 | --- | --- | --- |
 | `malicious-file` | CRITICAL–MEDIUM | `math_init.js`, `Math_Symbol.js`, `setup.mjs`, `bun_environment.js`, `setup_bun.js`, `actionsSecrets.json`, `format-results.txt`, anywhere including inside `node_modules` |
 | `hash-match` | CRITICAL | SHA-256 match against 14 known artefacts across all three waves |
 | `install-hook` | CRITICAL–MEDIUM | `"preinstall": "node setup.mjs"` exactly, plus any install hook that fetches or evaluates code |
-| `ide-persistence` | CRITICAL–MEDIUM | `.vscode/tasks.json` with `runOn: folderOpen`, `.claude/settings.json` command hooks, any IDE config referencing worm artefacts |
+| `ide-persistence` | CRITICAL–MEDIUM | `.vscode/tasks.json` with `runOn: folderOpen`, `.claude/settings.json` command hooks, and any IDE or coding-agent config referencing worm artefacts — `.claude`, `.vscode`, `.cursor`, `.idea`, `.archon`, `.windsurf`, `.continue`, `.gemini`, `.aider`, `.roo`, `.cline`, `.kilocode`, `.opencode` |
+| `app-bundle` | CRITICAL–MEDIUM | Electron `.asar` archives and installed application bundles: a packed payload, the dropper, worm content signatures in bundled code, and affected package families shipped inside |
 | `workflow` | CRITICAL–INFO | `codeql_analysis.yml` carrying worm indicators, `shai-hulud-workflow.yml`, `formatter_*.yml`, `SHA1HULUD` runners, workflows serialising the whole `secrets` context |
 | `signature` | CRITICAL–INFO | 30 content signatures: campaign markers, `npm-cache[.]com`, the Ethereum contract, the pinned Bun release, IMDS and Vault harvesting |
 | `compromised-version` | HIGH | Exact `name@version` matches in `package.json`, `package-lock.json`, `npm-shrinkwrap.json`, `pnpm-lock.yaml`, `yarn.lock` (v1 and Berry), `bun.lock`, `bun.lockb`, `go.mod` and `go.sum` |
@@ -111,6 +112,39 @@ Ten checks, each reporting `CRITICAL`, `HIGH`, `MEDIUM` or `INFO`.
 | `host-*` | CRITICAL–INFO | Run lock `/tmp/tmp.dpkg_*.lock`, live processes running the payload, payloads outside project trees, Bun binaries in temp, cron/systemd/launchd/Scheduled Tasks/registry Run keys, user-level IDE config, live connections to network IoCs |
 | `credential-exposure` | INFO | Which credentials on this host a preinstall script could read — the rotation list once a hit is confirmed |
 | `context` | INFO | Whether the scan ran in a container or in CI, which changes what a hit means |
+
+### Desktop apps and the Bun question
+
+The worm *downloads* Bun v1.3.13 as its execution vehicle. Bun the package
+manager is one of the better defences against it:
+
+| Manager | Runs dependency lifecycle scripts by default? |
+| --- | --- |
+| npm | yes |
+| yarn classic | yes |
+| pnpm ≥ 10 | no — `onlyBuiltDependencies` / `allowBuilds` |
+| bun | no — `trustedDependencies` only |
+
+Bun ships a default allowlist of 367 popular packages. None of `keyv`,
+`flat-cache`, `file-entry-cache`, `cacheable`, `cacheable-request`,
+`cache-manager` or `ecto` is on it, so `bun install` would not have run this
+`preinstall`. Neither Bun nor pnpm blocks the IDE-persistence route.
+
+Apps built with web technologies are exposed on three separate paths, and only
+one of them can reach an end user:
+
+1. **Build and dev machines** — the confirmed, high-risk path. Credentials on the
+   machine that ran `npm install` are gone, including publishing and signing
+   tokens. The `--host` mode covers this.
+2. **The shipped artefact** — bundlers include only *imported* modules, and the
+   dropper is never imported, so it usually does not ship. Electron builds that
+   pack `node_modules` verbatim into `app.asar` do ship it. It still does not run
+   on the user's machine unless the app installs packages at runtime. The
+   `app-bundle` check covers this, searching `.asar` archives in place without
+   unpacking them.
+3. **IDE and coding-agent config** — ecosystem-independent. A `git pull` plus a
+   folder open is enough, whatever the app is built with and whichever package
+   manager it uses.
 
 ### The Go ecosystem too
 
@@ -124,6 +158,7 @@ The same maintainer's GitHub repositories feed the Go module proxy, so
 
 | Environment | How |
 | --- | --- |
+| Installed desktop apps | `./radar.sh --host-only` inspects `/Applications`, `~/Applications`, `/opt`, `%LOCALAPPDATA%\Programs` and `%ProgramFiles%` for `.asar` bundles and unpacked payloads |
 | macOS, Linux workstation | `./radar.sh --host ~/Sites` |
 | Windows workstation | `.\radar.ps1 -Host C:\Sites` |
 | CI pipeline | Templates in `ci/` for GitHub Actions, Azure Pipelines and GitLab CI |
@@ -274,10 +309,10 @@ Verified on:
 
 | Platform | Suite | Result |
 | --- | --- | --- |
-| bash 5.2 on Alpine, BusyBox userland | `run-tests.sh` | 35/35 |
-| bash 5.x on Debian 12, GNU coreutils | `run-tests.sh` | 35/35 |
-| bash 3.2, the macOS system version | `run-tests.sh` | 35/35 |
-| PowerShell 7.4 on Ubuntu 22.04 arm64 | `run-tests.ps1` | 38/38, including engine parity |
+| bash 5.2 on Alpine, BusyBox userland | `run-tests.sh` | 43/43 |
+| bash 5.x on Debian 12, GNU coreutils | `run-tests.sh` | 43/43 |
+| bash 3.2, the macOS system version | `run-tests.sh` | 43/43 |
+| PowerShell 7.4 on Ubuntu 22.04 arm64 | `run-tests.ps1` | 44/44, including engine parity |
 
 Fixtures live in `test-cases/`. They are inert samples: no real payload, no real
 obfuscated code, no network calls. The malicious hashes in `iocs/hashes.txt` are
@@ -316,6 +351,12 @@ Stated plainly, because a security tool that oversells itself is worse than none
   VS Code or Claude Code session startup"; `folderOpen` is the only tasks.json
   mechanism that does that. The check also matches on artefact references, so it
   fires either way.
+- **`.asar` matching is a byte scan, not a format parse.** It reads the archive
+  in place, so it finds packed filenames and bundled code without unpacking, but
+  it cannot tell you which packed file a hit came from. Bundles above
+  `--max-bundle-mb` (default 512) are skipped and reported as skipped.
+- **An `app-bundle` family hit is not an infection.** It says the app ships a
+  package family the worm republished; the resolved version still needs checking.
 - **A clean result is not proof of safety.** It means none of these indicators
   are present, with the IoC set you have.
 

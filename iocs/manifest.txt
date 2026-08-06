@@ -1,6 +1,6 @@
 # Shai-Hulud Radar — IoC set manifest
 # Fields: key|value
-ioc_set_version|2026.08.06-1
+ioc_set_version|2026.08.06-2
 campaign|Shai-Hulud: Here We Go Again (third wave)
 first_seen|2026-08-04
 covers|2025-09 Shai-Hulud v1, 2025-11 The Second Coming, 2026-08 Here We Go Again

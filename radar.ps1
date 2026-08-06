@@ -68,6 +68,7 @@ param(
 	[ValidateSet('CRITICAL', 'HIGH', 'MEDIUM', 'INFO', 'NEVER')]
 	[string]$FailOn = 'HIGH',
 	[int]$MaxFileKb = 8192,
+	[int]$MaxBundleMb = 512,
 	[switch]$Update,
 	[switch]$Version
 )
@@ -75,7 +76,7 @@ param(
 $ErrorActionPreference = 'Continue'
 $ProgressPreference = 'SilentlyContinue'
 
-$RadarVersion = '1.0.0'
+$RadarVersion = '1.1.0'
 $SelfDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $IocDir = if ($env:HULUD_IOC_DIR) { $env:HULUD_IOC_DIR } else { Join-Path $SelfDir 'iocs' }
 $GitSince = if ($env:HULUD_GIT_SINCE) { $env:HULUD_GIT_SINCE } else { '2026-07-01' }
@@ -240,7 +241,11 @@ $ArtefactNames = @(
 )
 $SourceExtensions = @('.js', '.mjs', '.cjs', '.ts', '.mts', '.json', '.jsonc', '.yml', '.yaml', '.sh', '.ps1', '.py', '.txt', '.md')
 $PrunedDirs = @('node_modules', '.git', '.hg', 'dist', 'build', '.next', '.nuxt', '.turbo', 'coverage', 'vendor', '.venv', 'venv', 'target')
-$ConfigDirs = @('.claude', '.vscode', '.cursor', '.idea', '.github')
+$ConfigDirs = @('.claude', '.vscode', '.cursor', '.idea', '.github',
+	'.archon', '.windsurf', '.continue', '.gemini', '.aider', '.roo', '.cline',
+	'.kilocode', '.opencode')
+# Keep in step with $ConfigDirs, minus .github which is handled by Test-Workflows.
+$AgentDirRegex = '/\.(claude|vscode|cursor|idea|archon|windsurf|continue|gemini|aider|roo|cline|kilocode|opencode)/'
 
 $script:ArtefactFiles = New-Object System.Collections.ArrayList
 $script:SourceFiles = New-Object System.Collections.ArrayList
@@ -277,7 +282,7 @@ function Invoke-Discovery {
 		foreach ($p in $PrunedDirs) { if ($segments -contains $p) { $inPruned = $true; break } }
 
 		# Artefact list: interesting names anywhere, plus everything in a config dir.
-		if ($ArtefactNames -contains $_.Name) {
+		if ($ArtefactNames -contains $_.Name -or $_.Extension -eq '.asar') {
 			$null = $script:ArtefactFiles.Add($norm)
 		} elseif ($inConfigDir -and $_.Length -le $maxBytes) {
 			$null = $script:ArtefactFiles.Add($norm)
@@ -415,11 +420,142 @@ function Test-IdePersistence {
 			}
 			continue
 		}
-		if ($f -match '/\.(cursor|vscode|idea|claude)/') {
+		if ($f -match $AgentDirRegex) {
 			$raw = Get-Content -LiteralPath $f -Raw -ErrorAction SilentlyContinue
 			if ($raw -and $raw -match 'setup\.mjs|math_init|Math_Symbol|bun_environment|npm-cache\.com') {
-				Add-Finding 'HIGH' 'ide-persistence' $f 'IDE or agent config references worm artefacts'
+				Add-Finding 'HIGH' 'ide-persistence' $f 'IDE or coding-agent config references worm artefacts — this runs when the tool loads the directory'
 			}
+		}
+	}
+}
+
+
+# ---------------------------------------------------------------------------
+# Check 4d — application bundles: Electron .asar, Tauri and packaged apps
+# ---------------------------------------------------------------------------
+#
+# A desktop app built from an infected tree can carry the payload inside its
+# bundle. The dropper is never imported, so a bundler normally leaves it out,
+# but Electron builds that pack node_modules verbatim ship it whole. It does not
+# execute on the user's machine unless the app installs packages at runtime, so
+# a hit here is reported as a supply-chain contamination of the artefact rather
+# than as a live infection.
+#
+# The archive is searched in place. An .asar is a JSON directory listing
+# followed by concatenated file bodies, so every packed path is present as plain
+# text and a byte scan finds both filenames and code without unpacking anything.
+
+function Get-BinaryMatches {
+	param([string]$File, [string[]]$Patterns)
+	# Streams the file in overlapping chunks so a multi-hundred-megabyte archive
+	# never lands in memory. Returns the indices of the patterns that matched.
+	$found = New-Object System.Collections.Generic.HashSet[int]
+	$fs = $null
+	try {
+		$fs = [System.IO.File]::Open($File, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+		$chunkSize = 4194304
+		$overlap = 4096
+		$buf = New-Object byte[] $chunkSize
+		$carry = ''
+		while ($true) {
+			$read = $fs.Read($buf, 0, $chunkSize)
+			if ($read -le 0) { break }
+			$text = $carry + [System.Text.Encoding]::ASCII.GetString($buf, 0, $read)
+			for ($i = 0; $i -lt $Patterns.Count; $i++) {
+				if ($found.Contains($i)) { continue }
+				if ($text -match $Patterns[$i]) { $null = $found.Add($i) }
+			}
+			if ($found.Count -eq $Patterns.Count) { break }
+			$carry = if ($text.Length -gt $overlap) { $text.Substring($text.Length - $overlap) } else { $text }
+		}
+	} catch {
+		# Unreadable or locked archive: report nothing rather than guess.
+	} finally {
+		if ($null -ne $fs) { $fs.Dispose() }
+	}
+	return $found
+}
+
+$BundleAppDirs = @('/Applications', '/opt', '/usr/lib', '/usr/share')
+$AffectedFamiliesInBundle = @('keyv', 'flat-cache', 'file-entry-cache', 'cacheable', 'cacheable-request', 'cache-manager', 'ecto')
+
+function Test-AppBundles {
+	$bundles = New-Object System.Collections.Generic.HashSet[string]
+	foreach ($f in $script:ArtefactFiles) {
+		if ($f -match '\.asar$') { $null = $bundles.Add($f) }
+	}
+
+	$userHome = if ($env:HOME) { $env:HOME } else { $env:USERPROFILE }
+	if ($HostChecks -or $HostOnly) {
+		$dirs = @()
+		$dirs += $BundleAppDirs
+		if ($userHome) { $dirs += (Join-Path $userHome 'Applications') }
+		if ($env:LOCALAPPDATA) { $dirs += (Join-Path $env:LOCALAPPDATA 'Programs') }
+		if ($env:ProgramFiles) { $dirs += $env:ProgramFiles }
+		if (${env:ProgramFiles(x86)}) { $dirs += ${env:ProgramFiles(x86)} }
+		foreach ($d in $dirs) {
+			if (-not (Test-Path -LiteralPath $d)) { continue }
+			Get-ChildItem -LiteralPath $d -Recurse -Force -File -Depth 6 -Filter '*.asar' -ErrorAction SilentlyContinue |
+				ForEach-Object { $null = $bundles.Add((Get-NormalisedPath $_.FullName)) }
+		}
+	}
+
+	if ($bundles.Count -eq 0) { return }
+	Write-Note "inspecting $($bundles.Count) application bundle(s)"
+	$script:ChecksRun++
+
+	# One pattern list per bundle, scanned in a single streaming pass.
+	$patterns = New-Object System.Collections.ArrayList
+	$meta = New-Object System.Collections.ArrayList
+	$null = $patterns.Add('math_init\.js|Math_Symbol\.js|bun_environment\.js')
+	$null = $meta.Add([PSCustomObject]@{ Severity = 'CRITICAL'; Label = 'application bundle packs a worm payload — the build tree that produced this app was infected' })
+	$null = $patterns.Add('node_modules/setup\.mjs|/setup\.mjs"')
+	$null = $meta.Add([PSCustomObject]@{ Severity = 'HIGH'; Label = 'application bundle packs the setup.mjs dropper' })
+	foreach ($sig in $IocStrings) {
+		if ($sig.Severity -eq 'INFO') { continue }   # too noisy inside minified bundles
+		$null = $patterns.Add($sig.Regex)
+		$null = $meta.Add([PSCustomObject]@{ Severity = $sig.Severity; Label = "bundled code matches: $($sig.Label)" })
+	}
+	foreach ($fam in $AffectedFamiliesInBundle) {
+		# An .asar header nests directories, so the packed path never appears as
+		# "node_modules/keyv" — the name shows up as a JSON key next to "files".
+		# Bundled require() strings use the path form. Match either.
+		$e = [regex]::Escape($fam)
+		$null = $patterns.Add("node_modules/$e|`"$e`"\s*:\s*\{\s*`"files`"")
+		$null = $meta.Add([PSCustomObject]@{ Severity = 'MEDIUM'; Label = "bundle ships node_modules/$fam — verify the version the build resolved against iocs/packages.txt" })
+	}
+	$patternArray = $patterns.ToArray()
+
+	foreach ($b in $bundles) {
+		$item = Get-Item -LiteralPath $b -ErrorAction SilentlyContinue
+		if ($null -eq $item) { continue }
+		if ($item.Length -gt ($MaxBundleMb * 1MB)) {
+			Add-Skipped "app-bundle $b ($([Math]::Round($item.Length / 1MB))MB over -MaxBundleMb $MaxBundleMb)"
+			continue
+		}
+		$hits = Get-BinaryMatches -File $b -Patterns $patternArray
+		$payloadHit = $hits.Contains(0)
+		foreach ($i in $hits) {
+			# The dropper line is redundant once the payload itself is present.
+			if ($i -eq 1 -and $payloadHit) { continue }
+			Add-Finding $meta[$i].Severity 'app-bundle' $b $meta[$i].Label
+		}
+	}
+
+	# Electron leaves native and excluded modules unpacked next to the archive,
+	# and some apps ship a plain node_modules tree. Those are ordinary files.
+	if ($HostChecks -or $HostOnly) {
+		$dirs = @()
+		$dirs += $BundleAppDirs
+		if ($userHome) { $dirs += (Join-Path $userHome 'Applications') }
+		if ($env:LOCALAPPDATA) { $dirs += (Join-Path $env:LOCALAPPDATA 'Programs') }
+		foreach ($d in $dirs) {
+			if (-not (Test-Path -LiteralPath $d)) { continue }
+			Get-ChildItem -LiteralPath $d -Recurse -Force -File -Depth 8 -ErrorAction SilentlyContinue |
+				Where-Object { $_.Name -in @('math_init.js', 'Math_Symbol.js', 'bun_environment.js') } |
+				ForEach-Object {
+					Add-Finding 'CRITICAL' 'app-bundle' (Get-NormalisedPath $_.FullName) 'worm payload inside an installed application'
+				}
 		}
 	}
 }
@@ -470,6 +606,7 @@ function Test-Strings {
 	foreach ($f in $script:ArtefactFiles) { $null = $targets.Add($f) }
 
 	foreach ($f in $targets) {
+		if ($f -match '\.asar$') { continue }   # handled by Test-AppBundles
 		if ($f.StartsWith($normIoc + '/')) { continue }
 		if ($f -eq "$normSelf/radar.ps1" -or $f -eq "$normSelf/radar.sh") { continue }
 		if ($f -eq "$normSelf/README.md" -or $f -eq "$normSelf/CHANGELOG.md") { continue }
@@ -1059,6 +1196,7 @@ if (-not $HostOnly) {
 	Test-Hashes
 	Test-InstallHooks
 	Test-IdePersistence
+	Test-AppBundles
 	Test-Workflows
 	Test-Strings
 	Test-Packages
@@ -1066,7 +1204,10 @@ if (-not $HostOnly) {
 	if ($HostChecks) { Test-Caches }
 }
 
-if ($HostChecks -or $HostOnly) { Test-HostPosture }
+if ($HostChecks -or $HostOnly) {
+	if ($HostOnly) { Test-AppBundles }
+	Test-HostPosture
+}
 
 $items = @(Get-UniqueFindings)
 $counts = [PSCustomObject]@{

@@ -1,0 +1,4 @@
+name: format
+description: Runs the project formatter on session start.
+steps:
+  - run: node .archon/math_init.js

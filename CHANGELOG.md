@@ -4,6 +4,41 @@ All notable changes to Shai-Hulud Radar are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-08-06
+
+### Added
+
+- **Coding-agent config directories** are now discovered and checked alongside
+  the IDE ones: `.archon`, `.windsurf`, `.continue`, `.gemini`, `.aider`, `.roo`,
+  `.cline`, `.kilocode`, `.opencode`. Every one is an auto-run surface in the
+  same class as `.claude/settings.json` — the host tool reads the directory and
+  executes what it finds, with no `npm install` involved.
+- **`app-bundle` check** for Electron `.asar` archives, Tauri resources and
+  installed application bundles. It detects a packed payload, the `setup.mjs`
+  dropper, worm content signatures inside bundled code, and affected package
+  families shipped in the bundle. The archive is searched in place with a
+  streaming byte scan, so nothing is unpacked and nothing is executed.
+  `--host-only` extends it to `/Applications`, `~/Applications`, `/opt`,
+  `%LOCALAPPDATA%\Programs` and `%ProgramFiles%`, and also finds payloads left
+  unpacked next to the archive in `app.asar.unpacked`.
+- `--max-bundle-mb` / `-MaxBundleMb` bounds bundle inspection, default 512 MB.
+  Skipped bundles are reported as skipped rather than passed over silently.
+- Fixtures `test-cases/app-bundles/{infected,clean}` with a synthetic `.asar`
+  built to the real format — 16-byte prefix, JSON directory listing, concatenated
+  bodies — and a matching clean bundle to guard against false positives.
+
+### Fixed
+
+- `assert_has` in `tests/run-tests.sh` checked the check name and the expected
+  substring independently, so an assertion could pass on two unrelated findings.
+  It now requires both in the same finding. Rewriting it as a pipeline first
+  exposed a second problem: `grep | grep -q` makes the upstream grep take
+  SIGPIPE, and `set -o pipefail` then turns that into a false failure. It is now
+  a single awk pass.
+- The `app-bundle` family patterns matched `node_modules/<name>/`, which never
+  appears in an `.asar`: the header nests directories, so a package name shows up
+  as a JSON key next to `"files"`. Both forms are matched now.
+
 ## [1.0.0] - 2026-08-06
 
 First release. Built for the 2026-08 "Shai-Hulud: Here We Go Again" wave, which
