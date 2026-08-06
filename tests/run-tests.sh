@@ -7,10 +7,10 @@
 #
 # Exit 0 when every assertion passes.
 #
-# Assertion count vs tests/run-tests.ps1: the two suites cover the same ground,
-# assertion for assertion. The PowerShell suite reports exactly three more,
-# because the parity checks that run both engines and compare them only work in
-# the image that has both interpreters.
+# Assertion count vs tests/run-tests.ps1: the two suites cover the same ground
+# except that the parity checks and the env -i check each live in only one of them,
+# so the totals differ. Both suites assert stderr is empty: that is not
+# shell-specific, as radar.ps1 proved by throwing silently for three releases.
 
 set -uo pipefail
 
@@ -165,6 +165,15 @@ else
 	ok "allowlist drops the Unicode data file entirely"
 fi
 assert_has malicious-file 'no worm indicators in the file' "an unallowlisted setup.mjs is reported at INFO, not HIGH"
+# Documentation is not a hook. Skill notes mentioning `node .vscode/mcp.js`, and a
+# .gitignore listing both directories, produced 38 CRITICALs across four ordinary
+# projects before the cross-link check was restricted to executable surfaces.
+if awk 'index($0, "cross-links the two config directories") > 0' "$WORK/out.json" | grep -q .; then
+	bad "documentation mentioning .vscode/mcp.js is not a cross-link" "reported as CRITICAL"
+else
+	ok "documentation mentioning .vscode/mcp.js is not a cross-link"
+fi
+assert_count critical 0 "the false-positive fixture raises no critical finding"
 
 echo
 echo "== 5d. a SUSPECT name with worm content still escalates"

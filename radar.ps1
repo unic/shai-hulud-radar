@@ -125,6 +125,26 @@ function Write-Note {
 
 function Add-Skipped { param([string]$Reason) $null = $script:Skipped.Add($Reason) }
 
+# Test-PathIgnored FILE -> $true when any ancestor directory holds a
+# .hulud-radar-ignore marker.
+#
+# The host checks search the user profile and temp directories directly rather than
+# through Invoke-Discovery, so they never saw the marker filter. On a Windows VM
+# where a checkout sits under the profile, that reported this tool's own fixtures as
+# "worm payload present outside a project tree" — a CRITICAL, on a clean host.
+function Test-PathIgnored {
+	param([string]$FullPath)
+	$d = Split-Path -Parent $FullPath
+	while ($d) {
+		if (Test-Path -LiteralPath (Join-Path $d '.hulud-radar-ignore')) { return $true }
+		$parent = Split-Path -Parent $d
+		if ($parent -eq $d) { break }
+		$d = $parent
+	}
+	return $false
+}
+
+
 # Phase timing, matching radar.sh. Written to stderr so it never contaminates
 # -Json or -Sarif. A scan over a large tree can run for minutes; without this the
 # only way to tell progress from a stall is to inspect the process list.
@@ -574,13 +594,24 @@ function Test-IdePersistence {
 		# .vscode/tasks.json folderOpen task calls .claude/setup.mjs — each
 		# directory points at the other one's dropper. No legitimate configuration
 		# does that, so this is the highest-confidence signal for this wave.
-		if ($f -match '/\.claude/' -or $f -match '/\.vscode/') {
+		# Two constraints, both learned the hard way on a real tree.
+		#
+		# Only the files that can actually execute count. Matching anything under
+		# .claude/ produced 38 CRITICALs across four ordinary projects, every one of
+		# them prose: skill documentation mentioning `.vscode/mcp.js`, and two
+		# .gitignore files. Documentation is not a hook.
+		#
+		# And the reference must be an invocation, not a mention. The campaign's
+		# shape is "command": "node .vscode/setup.mjs", so an interpreter has to
+		# precede the path — the same correction the live-process check needed.
+		if ($f -match '/\.claude/(settings\.json|settings\.local\.json|mcp\.json|tasks\.json|launch\.json)$' -or
+			$f -match '/\.vscode/(tasks\.json|launch\.json|settings\.json|mcp\.json)$') {
 			$raw = Get-Content -LiteralPath $f -Raw -ErrorAction SilentlyContinue
 			if ($raw) {
-				if ($f -match '/\.claude/' -and $raw -match '\.vscode/[A-Za-z0-9_.-]*\.(mjs|cjs|js)') {
+				if ($f -match '/\.claude/' -and $raw -match '(node|bun|npx|deno)[^"]*\.vscode/[A-Za-z0-9_./-]*\.(mjs|cjs|js)') {
 					Add-Finding 'CRITICAL' 'ide-persistence' $f 'Claude Code config executes a script inside .vscode/ — the 2026-08 wave cross-links the two config directories'
 				}
-				if ($f -match '/\.vscode/' -and $raw -match '\.claude/[A-Za-z0-9_.-]*\.(mjs|cjs|js)') {
+				if ($f -match '/\.vscode/' -and $raw -match '(node|bun|npx|deno)[^"]*\.claude/[A-Za-z0-9_./-]*\.(mjs|cjs|js)') {
 					Add-Finding 'CRITICAL' 'ide-persistence' $f 'VS Code config executes a script inside .claude/ — the 2026-08 wave cross-links the two config directories'
 				}
 			}
@@ -781,6 +812,7 @@ function Test-AppBundles {
 			Get-ChildItem -LiteralPath $d -Recurse -Force -File -Depth 8 -ErrorAction SilentlyContinue |
 				Where-Object { $_.Name -in @('math_init.js', 'Math_Symbol.js', 'bun_environment.js') } |
 				ForEach-Object {
+					if (Test-PathIgnored $_.FullName) { return }
 					Add-Finding 'CRITICAL' 'app-bundle' (Get-NormalisedPath $_.FullName) 'worm payload inside an installed application'
 				}
 		}
@@ -1327,6 +1359,7 @@ function Test-HostPosture {
 		if (-not (Test-Path -LiteralPath $d)) { continue }
 		Get-ChildItem -LiteralPath $d -Recurse -Force -File -Depth 4 -ErrorAction SilentlyContinue |
 			Where-Object { $_.Name -in @('math_init.js', 'Math_Symbol.js', 'bun_environment.js') } | ForEach-Object {
+				if (Test-PathIgnored $_.FullName) { return }
 				Add-Finding 'CRITICAL' 'host-payload' (Get-NormalisedPath $_.FullName) 'worm payload present outside a project tree'
 			}
 	}
@@ -1380,7 +1413,7 @@ function Test-HostPosture {
 			Get-ChildItem -LiteralPath $d -Recurse -Force -File -ErrorAction SilentlyContinue |
 				Select-Object -First 2000 | ForEach-Object {
 					$c = Get-Content -LiteralPath $_.FullName -Raw -ErrorAction SilentlyContinue
-					if ($c -and $c -match $WormArtefactRegex) {
+					if ($c -and $c -match $WormArtefactRegex -and -not (Test-PathIgnored $_.FullName)) {
 						Add-Finding 'CRITICAL' 'host-persistence' (Get-NormalisedPath $_.FullName) 'scheduled task or service unit references a worm artefact'
 					}
 				}

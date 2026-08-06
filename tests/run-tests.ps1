@@ -12,9 +12,10 @@
 	Assertion count vs tests/run-tests.sh: the two suites cover the same ground
 	except for two deliberate differences, so do not expect the totals to match.
 	The three parity checks at the end live only here, because this is the image
-	that carries both interpreters. The stderr-cleanliness and stripped-environment
-	assertions live only in run-tests.sh, because they exist to catch `set -u` and
-	awk failures specific to the shell engine.
+	that carries both interpreters. The stripped-environment assertion lives only in
+	run-tests.sh, because env -i has no PowerShell equivalent. Both suites assert
+	stderr is empty — that is not shell-specific, as radar.ps1 proved by throwing on
+	every clean application bundle for three releases while this suite stayed green.
 #>
 
 $ErrorActionPreference = 'Continue'
@@ -145,6 +146,15 @@ if ($r.findings | Where-Object { $_.location -like '*regenerate-unicode-properti
 	Ok 'allowlist drops the Unicode data file entirely'
 }
 Assert-Has $r 'malicious-file' 'no worm indicators in the file' 'an unallowlisted setup.mjs is reported at INFO, not HIGH'
+# Documentation is not a hook. Skill notes mentioning `node .vscode/mcp.js`, and a
+# .gitignore listing both directories, produced 38 CRITICALs across four ordinary
+# projects before the cross-link check was restricted to executable surfaces.
+if ($r.findings | Where-Object { $_.detail -like '*cross-links the two config directories*' }) {
+	Bad 'documentation mentioning .vscode/mcp.js is not a cross-link' 'reported as CRITICAL'
+} else {
+	Ok 'documentation mentioning .vscode/mcp.js is not a cross-link'
+}
+Assert-Count $r 'critical' 0 'the false-positive fixture raises no critical finding'
 
 Write-Output ''
 Write-Output '== 5d. a SUSPECT name with worm content still escalates'

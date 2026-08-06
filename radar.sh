@@ -263,6 +263,23 @@ skip_check() { CHECKS_SKIPPED="${CHECKS_SKIPPED}${CHECKS_SKIPPED:+, }$1"; }
 # strip_comments FILE -> the file's meaningful lines, without comments or blanks.
 strip_comments() { sed -e 's/\r$//' "$1" 2>/dev/null | grep -v '^[[:space:]]*#' | grep -v '^[[:space:]]*$'; }
 
+# path_is_ignored FILE -> true when any ancestor directory holds a
+# .hulud-radar-ignore marker.
+#
+# The host checks search $HOME and the temp directories directly rather than
+# through discover(), so they never saw the marker filter. On a machine where a
+# checkout sits close enough to $HOME, that reported this tool's own fixtures as
+# "worm payload present outside a project tree" — a CRITICAL, on a clean host.
+# Walking up per finding is cheap because findings are few.
+path_is_ignored() {
+	local d="${1%/*}"
+	while [ -n "$d" ] && [ "$d" != "/" ] && [ "$d" != "." ]; do
+		[ -e "$d/.hulud-radar-ignore" ] && return 0
+		d="${d%/*}"
+	done
+	return 1
+}
+
 # ---------------------------------------------------------------------------
 # SHA-256 helper
 # ---------------------------------------------------------------------------
@@ -918,14 +935,24 @@ check_ide_persistence() {
 	# the .vscode/tasks.json folderOpen task calls .claude/setup.mjs — each
 	# directory points at the other one's dropper. No legitimate configuration
 	# does that, so this is the highest-confidence signal for this wave.
-	grep -E '/\.claude/' "$ARTEFACT_FILES" 2>/dev/null | while IFS= read -r f; do
+	# Two constraints, both learned the hard way on a real tree:
+	#
+	# Only the files that can actually execute count. Matching anything under
+	# .claude/ produced 38 CRITICALs across four ordinary projects, every one of
+	# them prose: skill documentation mentioning `.vscode/mcp.js`, and two
+	# .gitignore files. Documentation is not a hook.
+	#
+	# And the reference must be an invocation, not a mention. The campaign's shape
+	# is "command": "node .vscode/setup.mjs", so an interpreter has to precede the
+	# path — the same correction the live-process check needed.
+	grep -E '/\.claude/(settings\.json|settings\.local\.json|mcp\.json|tasks\.json|launch\.json)$' "$ARTEFACT_FILES" 2>/dev/null | while IFS= read -r f; do
 		[ -f "$f" ] || continue
-		grep -qE '\.vscode/[A-Za-z0-9_.-]*\.(mjs|cjs|js)' "$f" 2>/dev/null && \
+		grep -qE '(node|bun|npx|deno)[^"]*\.vscode/[A-Za-z0-9_./-]*\.(mjs|cjs|js)' "$f" 2>/dev/null && \
 			add_finding "CRITICAL" "ide-persistence" "$f" 'Claude Code config executes a script inside .vscode/ — the 2026-08 wave cross-links the two config directories'
 	done
-	grep -E '/\.vscode/' "$ARTEFACT_FILES" 2>/dev/null | while IFS= read -r f; do
+	grep -E '/\.vscode/(tasks\.json|launch\.json|settings\.json|mcp\.json)$' "$ARTEFACT_FILES" 2>/dev/null | while IFS= read -r f; do
 		[ -f "$f" ] || continue
-		grep -qE '\.claude/[A-Za-z0-9_.-]*\.(mjs|cjs|js)' "$f" 2>/dev/null && \
+		grep -qE '(node|bun|npx|deno)[^"]*\.claude/[A-Za-z0-9_./-]*\.(mjs|cjs|js)' "$f" 2>/dev/null && \
 			add_finding "CRITICAL" "ide-persistence" "$f" 'VS Code config executes a script inside .claude/ — the 2026-08 wave cross-links the two config directories'
 	done
 
@@ -1125,6 +1152,7 @@ check_app_bundles() {
 			find "$d" -maxdepth 8 -type f \
 				\( -name 'math_init.js' -o -name 'Math_Symbol.js' -o -name 'bun_environment.js' \) \
 				-print 2>/dev/null | while IFS= read -r f; do
+					path_is_ignored "$f" && continue
 					add_finding "CRITICAL" "app-bundle" "$f" 'worm payload inside an installed application'
 				done
 		done
@@ -1428,6 +1456,7 @@ check_host() {
 	for d in "${TMPDIR:-/tmp}" /tmp /var/tmp "$HOME" /usr/local/lib/node_modules /usr/lib/node_modules /opt; do
 		[ -d "$d" ] || continue
 		find "$d" -maxdepth 4 -type f \( -name 'math_init.js' -o -name 'Math_Symbol.js' -o -name 'bun_environment.js' \) -print 2>/dev/null | while IFS= read -r f; do
+			path_is_ignored "$f" && continue
 			add_finding "CRITICAL" "host-payload" "$f" 'worm payload present outside a project tree'
 		done
 	done
@@ -1457,6 +1486,7 @@ check_host() {
 	         "$HOME/.config/systemd/user" "$HOME/Library/LaunchAgents" /Library/LaunchAgents /Library/LaunchDaemons; do
 		[ -d "$d" ] || continue
 		grep -r -l -E 'math_init|Math_Symbol|setup\.mjs|bun_environment|npm-cache\.com' "$d" 2>/dev/null | while IFS= read -r f; do
+			path_is_ignored "$f" && continue
 			add_finding "CRITICAL" "host-persistence" "$f" 'scheduled task or service unit references a worm artefact'
 		done
 	done
