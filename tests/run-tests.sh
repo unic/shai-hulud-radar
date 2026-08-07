@@ -504,6 +504,29 @@ else
 fi
 
 echo
+echo "== 13. PowerShell sources can be read by Windows PowerShell 5.1"
+# 5.1 decodes a BOM-less script with the ANSI code page rather than UTF-8, and the
+# PowerShell engine does this for source files as well as for Get-Content. Our
+# em-dashes then arrive as "â€”", and U+201D is a closing double quote to the
+# tokenizer, so every string carrying one ends early and the file will not parse.
+# radar.ps1 shipped that way until 1.8.4. This suite cannot catch it by running the
+# script — the images carry PowerShell 7.4, which defaults to UTF-8 — so assert on
+# the bytes instead, which works in every environment including this one.
+for ps1 in "$ROOT/radar.ps1" "$ROOT/tests/run-tests.ps1"; do
+	ps1_name="${ps1#$ROOT/}"
+	if LC_ALL=C grep -q '[^ -~	]' "$ps1"; then
+		if [ "$(head -c 3 "$ps1" | od -An -tx1 | tr -d ' \n')" = "efbbbf" ]; then
+			ok "$ps1_name holds non-ASCII characters and opens with a UTF-8 BOM"
+		else
+			bad "$ps1_name holds non-ASCII characters and opens with a UTF-8 BOM" \
+				"no BOM: Windows PowerShell 5.1 reads this as ANSI and the parse fails"
+		fi
+	else
+		ok "$ps1_name is pure ASCII, so no encoding can misread it"
+	fi
+done
+
+echo
 echo "----------------------------------------"
 printf 'passed: %s   failed: %s\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ] || exit 1

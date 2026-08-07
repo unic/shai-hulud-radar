@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
 	Assertions for radar.ps1, plus a parity check against radar.sh.
 
@@ -473,6 +473,29 @@ if (Get-Command bash -ErrorAction SilentlyContinue) {
 	}
 } else {
 	Write-Output '  SKIP  parity (bash not available in this image)'
+}
+
+Write-Output ''
+Write-Output '== 14. PowerShell sources can be read by Windows PowerShell 5.1'
+# 5.1 decodes a BOM-less script with the ANSI code page rather than UTF-8, and the
+# engine does this for source files as well as for Get-Content. Our em-dashes then
+# arrive as "â€”", and U+201D is a closing double quote to the tokenizer, so every
+# string carrying one ends early and the file will not parse. This suite runs on
+# 7.4, which defaults to UTF-8 and cannot see the fault by executing the script, so
+# assert on the bytes.
+foreach ($psName in @('radar.ps1', 'tests/run-tests.ps1')) {
+	$psPath = Join-Path $Root $psName
+	$psBytes = [System.IO.File]::ReadAllBytes($psPath)
+	$psNonAscii = $false
+	foreach ($b in $psBytes) { if ($b -gt 127) { $psNonAscii = $true; break } }
+	if (-not $psNonAscii) {
+		Ok "$psName is pure ASCII, so no encoding can misread it"
+	} elseif ($psBytes.Length -ge 3 -and $psBytes[0] -eq 0xEF -and $psBytes[1] -eq 0xBB -and $psBytes[2] -eq 0xBF) {
+		Ok "$psName holds non-ASCII characters and opens with a UTF-8 BOM"
+	} else {
+		Bad "$psName holds non-ASCII characters and opens with a UTF-8 BOM" `
+			'no BOM: Windows PowerShell 5.1 reads this as ANSI and the parse fails'
+	}
 }
 
 Write-Output ''

@@ -143,6 +143,15 @@ the last two fields.
   matched a `ugrep` searching for those names and produced a CRITICAL on a clean
   machine. The check now requires an interpreter executing the file and excludes
   search and shell tooling. Same principle behind the root `.hulud-radar-ignore`.
+- **A `.ps1` that is not pure ASCII needs a UTF-8 BOM.** Windows PowerShell 5.1
+  decodes a BOM-less script with the ANSI code page, and the engine does this for
+  source files, not only for `Get-Content`. Our em-dashes then arrive as `â€”`,
+  and U+201D is a closing double quote to the tokenizer, so every string holding
+  one ends early. `radar.ps1 -Update` died with thirteen parse errors on a user's
+  machine while PowerShell 7.4 — which defaults to UTF-8 — ran it fine here for
+  eleven releases. Section 13 of `run-tests.sh` and section 14 of `run-tests.ps1`
+  assert the first three bytes, because no image ships 5.1 and executing the
+  script on a correct decoder can never reveal this.
 - **PowerShell enumerates a collection on output.** `return $found` from a function
   emits the set's *elements*, and an empty set emits nothing, so the caller gets
   `$null` rather than an empty collection. Write `return ,$found`. This produced

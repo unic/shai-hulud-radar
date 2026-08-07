@@ -682,11 +682,20 @@ Verified on:
 
 | Platform | Suite | Result |
 | --- | --- | --- |
-| bash 5.2 on Alpine, BusyBox userland | `run-tests.sh` | 95/95 |
-| bash 3.2, the macOS system version | `run-tests.sh` | 95/95 |
-| bash 5.x on Debian 12 slim, GNU coreutils | `run-tests.sh` | 86/86 — no `git`, `curl` or `ps`, so those assertions skip |
-| bash 5.2 with `--network none` | `run-tests.sh` | 88/88 — the network assertions skip or assert the offline path |
-| PowerShell 7.4 on Ubuntu 22.04 arm64 | `run-tests.ps1` | 96/96, including engine parity |
+| bash 5.2 on Alpine, BusyBox userland | `run-tests.sh` | 97/97 |
+| bash 3.2, the macOS system version | `run-tests.sh` | 97/97 |
+| bash 5.x on Debian 12 slim, GNU coreutils | `run-tests.sh` | 88/88 — no `git`, `curl` or `ps`, so those assertions skip |
+| bash 5.2 with `--network none` | `run-tests.sh` | 90/90 — the network assertions skip or assert the offline path |
+| PowerShell 7.4 on Ubuntu 22.04 arm64 | `run-tests.ps1` | 98/98, including engine parity |
+
+Windows PowerShell 5.1 is a supported target but is not in that list, because no
+image ships it. Both suites assert the one property that version needs and the
+others do not: `radar.ps1` and `tests/run-tests.ps1` open with a UTF-8 BOM. 5.1
+decodes a BOM-less script with the ANSI code page rather than UTF-8, and the
+engine does this for source files, not only for `Get-Content`. Both files carry
+em-dashes, which arrive under ANSI as `â€”` — and U+201D is a closing double quote
+to the tokenizer, so every string holding one ends early and the file will not
+parse. Keep the BOM on any `.ps1` here that stops being pure ASCII.
 
 The counts differ by environment because assertions that need a missing tool skip
 rather than fail. The two suites also differ from each other by design:

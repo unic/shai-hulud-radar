@@ -4,6 +4,47 @@ All notable changes to Shai-Hulud Radar are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.4] - 2026-08-07
+
+`radar.ps1 -Update` failed to parse on Windows PowerShell 5.1 with thirteen
+errors and never ran a line. The file was fine; the decoder was not.
+
+### Fixed
+
+- **`radar.ps1` and `tests/run-tests.ps1` now open with a UTF-8 BOM.** Windows
+  PowerShell 5.1 decodes a BOM-less script with the ANSI code page rather than
+  UTF-8, and the engine does this when reading source files, not only in
+  `Get-Content`. Both files carry em-dashes. Under ANSI, `—` (`E2 80 94`) arrives
+  as `â€”`, and U+201D is a closing double quote to the PowerShell tokenizer, so
+  every string holding one terminates early and the parse collapses into a cascade
+  of unbalanced braces and unterminated strings.
+
+  Decoding our own file as Windows-1252 and handing it to the PowerShell parser
+  reproduces the report exactly — thirteen errors, the first two being
+  `line 258: Expressions are only allowed as the first element of a pipeline` and
+  `line 260: Unexpected token 'colon' }`. The reporter's line numbers matched this
+  file to the line, which is what ruled out a corrupted copy: mojibake does not
+  change a line count.
+
+  PowerShell 7 is unaffected either way — it defaults to UTF-8 and reads the BOM
+  without complaint. A scan of the same fixture returns byte-identical JSON before
+  and after the change, no BOM reaches stdout, and the suite still passes on 7.4
+  including engine parity.
+
+### Added
+
+- **Both suites assert every shipped `.ps1` is pure ASCII or opens with a BOM.**
+  This is the second Windows-only fault to reach a user through a suite that runs
+  PowerShell 7.4 on Linux, after `return $found` unrolling an empty collection.
+  Running the script cannot catch an encoding fault on an interpreter that decodes
+  correctly, so the assertion reads the first three bytes instead, which works in
+  every environment including the bash images. Verified to fail against the
+  BOM-less files before the fix.
+
+  Windows PowerShell 5.1 itself remains untested here: no image ships it, and this
+  fix rests on Microsoft's documented behaviour plus a reproduction of the decode,
+  not on a 5.1 run.
+
 ## [1.8.3] - 2026-08-06
 
 A `--timing` run over 18,224 `package.json` files put `install-hooks` at 301
