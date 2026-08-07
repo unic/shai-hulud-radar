@@ -139,6 +139,25 @@ the last two fields.
   `gestures/utils/setup.mjs` is a real module. Both names carry the `SUSPECT` tier
   and are graded by content, with `iocs/allowlist.txt` dropping known-legitimate
   paths. Fixtures for both live in `test-cases/false-positives/`.
+- **An agent directory can contain a whole repository.** Claude Code puts git
+  worktrees in `.claude/worktrees/<name>/`, so `node_modules` ends up inside a
+  directory the persistence check reads as an auto-run surface. Check 4c then
+  graded every parser in the tree: `Math_Symbol` is a Unicode general category
+  carried by acorn, typescript, prismjs, monaco-editor, regexpp and oniguruma,
+  and bundler output names `setup.mjs`. A developer's scan returned 149 HIGH
+  findings with no infection in it. Both the discovery walk and check 4c now
+  skip `node_modules` under an agent directory — two guards, because the
+  artefact-name pass lists every `package.json` in the tree regardless of the
+  discovery prune. The exemption is for dependency trees only: agent config
+  nested inside a worktree still reports, and
+  `test-cases/infected-2026-08/.claude/worktrees/…/.cursor/rules/` holds that
+  boundary.
+- **A global gitignore silently drops fixtures.** `node_modules` appears in
+  nearly every developer's `~/.gitignore`, and six `test-cases/` fixtures were
+  never committed because of it — a fresh clone ran a weaker suite than the
+  working copy for months. `.gitignore` now re-includes
+  `test-cases/**/node_modules/**`. After adding a fixture, check
+  `git status --short` lists it.
 - **Never report the act of scanning.** `ps ax | grep 'math_init|Math_Symbol'`
   matched a `ugrep` searching for those names and produced a CRITICAL on a clean
   machine. The check now requires an interpreter executing the file and excludes
