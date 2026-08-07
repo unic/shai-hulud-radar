@@ -18,10 +18,19 @@ one of them was the same mistake, and not one of them was a worm.
   workspace rules from `.agents/rules`, with `.agent/rules` still supported.
   Neither was scanned before.
 
-  Not covered, and worth knowing: `AGENTS.md`, `GEMINI.md` and `CLAUDE.md` sit at
-  the repository root rather than in an agent directory, so check 4c never sees
-  them. They are read on every session by most of these tools. Closing that gap
-  needs its own check and its own severity argument.
+  Deliberately still not covered: `AGENTS.md`, `GEMINI.md` and `CLAUDE.md`. They
+  sit at the repository root rather than in an agent directory, so check 4c never
+  sees them, and that is the right default. The two surfaces are not comparable.
+  A `folderOpen` task or a `.codex/` hook executes with no model in the loop; an
+  instruction file only persuades an agent to act, which needs a permissive
+  permission mode to land, and no observed sample of this campaign uses one.
+  Against that, these three filenames are where people write *about* the worm —
+  this repository's own `README.md` carries 29 artefact literals and its
+  `CHANGELOG.md` 24 — so a literal match would reproduce the false-positive class
+  fixed below, one directory up. Should the campaign start using them, the check
+  has to grade content the way check 1 does: an imperative to execute the
+  artefact rather than a mention, reported at INFO, below the `--fail-on MEDIUM`
+  CI gate.
 
 ### Fixed
 
