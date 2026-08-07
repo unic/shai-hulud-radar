@@ -682,16 +682,18 @@ Verified on:
 
 | Platform | Suite | Result |
 | --- | --- | --- |
-| bash 5.2 on Alpine, BusyBox userland | `run-tests.sh` | 90/90, and 91/91 with `git` and `curl` installed |
-| bash 3.2, the macOS system version | `run-tests.sh` | 90/90 |
-| bash 5.x on Debian 12 slim, GNU coreutils | `run-tests.sh` | 81/81 — no `git`, `curl` or `ps`, so those assertions skip |
-| bash 5.2 with `--network none` | `run-tests.sh` | 83/83 — the network assertions skip or assert the offline path |
-| PowerShell 7.4 on Ubuntu 22.04 arm64 | `run-tests.ps1` | 92/92, including engine parity |
+| bash 5.2 on Alpine, BusyBox userland | `run-tests.sh` | 95/95 |
+| bash 3.2, the macOS system version | `run-tests.sh` | 95/95 |
+| bash 5.x on Debian 12 slim, GNU coreutils | `run-tests.sh` | 86/86 — no `git`, `curl` or `ps`, so those assertions skip |
+| bash 5.2 with `--network none` | `run-tests.sh` | 88/88 — the network assertions skip or assert the offline path |
+| PowerShell 7.4 on Ubuntu 22.04 arm64 | `run-tests.ps1` | 96/96, including engine parity |
 
 The counts differ by environment because assertions that need a missing tool skip
-rather than fail. The PowerShell suite reports three more than `run-tests.sh` by
-design: the parity checks that run both engines and compare them only work in the
-image carrying both interpreters. Both suite headers state this.
+rather than fail. The two suites also differ from each other by design:
+`run-tests.ps1` carries three parity checks that run both engines and compare
+them, which only work in the image holding both interpreters, and `run-tests.sh`
+carries assertions with no PowerShell equivalent. Both suite headers state their
+own arithmetic.
 
 Fixtures live in `test-cases/`. They are inert samples: no real payload, no real
 obfuscated code, no network calls. The malicious hashes in `iocs/hashes.txt` are

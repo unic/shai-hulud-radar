@@ -4,6 +4,49 @@ All notable changes to Shai-Hulud Radar are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.3] - 2026-08-06
+
+A `--timing` run over 18,224 `package.json` files put `install-hooks` at 301
+seconds, ahead of `app-bundles` at 207 and `signatures` at 232. The handoff notes
+had named `package-caches` as the phase to fix next; it came in at 131 seconds,
+inside its documented band. Measure before optimising.
+
+### Changed
+
+- **`check_install_hooks` reads each manifest once, in `awk`.** The per-file shell
+  loop forked `tr`, three `grep`s, a `head` and a second `tr` for every manifest,
+  plus two more `grep`s wherever a `"files"` array appeared: roughly 120,000
+  processes on this tree, and the process spawns were the whole cost. One `awk`
+  pass now reads the files and emits only the candidates; the classification stays
+  in the shell, where it runs a few hundred times instead of 18,224. The phase fell
+  from 301 s to 7 s over `~/Sites`, and from 56 s to 1 s over a single
+  2,856-manifest tree measured on its own.
+
+  Every severity, check identifier and detail string is unchanged, including the
+  trailing space that `grep | head -3 | tr '\n' ' '` left on the generic hook
+  detail. Old and new engines produce byte-identical JSON on two real trees and on
+  hand-built cases for CRLF endings, tab indentation, a minified single-line
+  manifest, a manifest with four hook lines, and one carrying both wave signatures.
+
+  That last case is the one worth naming: reading line by line invites deciding the
+  verdict at the first match, which would report the 2025-11 signature whenever it
+  sits above the 2026-08 one. The original `grep` scanned the whole file for
+  `setup.mjs` before looking for `setup_bun.js`. The `awk` records both and picks
+  after the loop, so precedence survives.
+
+  `radar.ps1` needs no equivalent change. It already reads each manifest once with
+  `Get-Content -Raw` and matches in-process, so the cost was specific to the shell
+  engine.
+
+### Fixed
+
+- **The verified-platforms table in `README.md` was stale for the third time.** It
+  claimed 90, 81, 83 and 92; the suites report 95, 86, 88 and 96. The note under it
+  also said the PowerShell suite runs "three more" assertions than `run-tests.sh`,
+  which stopped being true once `run-tests.sh` grew assertions with no PowerShell
+  equivalent — the difference is now one. The note describes the arithmetic instead
+  of quoting a number that drifts.
+
 ## [1.8.2] - 2026-08-06
 
 ### Added

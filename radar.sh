@@ -22,7 +22,7 @@
 
 set -uo pipefail
 
-VERSION="1.8.2"
+VERSION="1.8.3"
 
 # ---------------------------------------------------------------------------
 # Locate self and the IoC set
@@ -851,40 +851,66 @@ check_hashes() {
 check_install_hooks() {
 	note "checking npm lifecycle hooks"
 	CHECKS_RUN=$((CHECKS_RUN + 1))
-	local f hookline manifest_body
-	grep -E '/package\.json$' "$ARTEFACT_FILES" 2>/dev/null | while IFS= read -r f; do
-		[ -f "$f" ] || continue
-		# A "files" array that ships the dropper. This is the publisher side of
-		# the worm: the package is configured to push the artefact to the
-		# registry. The compromised core/keyv/package.json listed both
-		# setup.mjs and Math_Symbol.js for publication.
-		manifest_body="$(tr -d ' \t\n\r' < "$f" 2>/dev/null)"
-		case "$manifest_body" in
-			*'"files":['*)
-				if printf '%s' "$manifest_body" | grep -qE '"(setup\.mjs|math_init\.js|Math_Symbol\.js)"'; then
-					if printf '%s' "$manifest_body" | grep -qE '"(pre|post)install":"[^"]*(setup\.mjs|math_init\.js)'; then
-						add_finding "CRITICAL" "publish-manifest" "$f" 'the "files" array publishes the dropper and an install hook runs it — this package would ship the worm to the registry'
-					else
-						add_finding "HIGH" "publish-manifest" "$f" 'the "files" array lists a worm artefact for publication — confirm the file is yours before publishing'
-					fi
-				fi ;;
-		esac
+	local kind f hookline
+	# One awk pass reads every manifest once and emits only the candidates.
+	# The per-file shell loop this replaces forked `tr`, three `grep`s, `head`
+	# and two more `grep`s per manifest: on a tree with 18,000 package.json
+	# files that is roughly 120,000 processes, and it cost 301 s of a 21-minute
+	# scan. The classification below stays in the shell, where it runs a few
+	# hundred times rather than 18,000.
+	awk '
+		$0 !~ /\/package\.json$/ { next }
+		{
+			f = $0
+			body = ""; hooks = ""; nhooks = 0; has_mjs = 0; has_bun = 0
+			while ((getline line < f) > 0) {
+				# Same set as the `tr -d " \t\n\r"` this replaces; the newline
+				# goes away with the line split.
+				s = line
+				gsub(/[ \t\r]/, "", s)
+				body = body s
+				if (line ~ /"preinstall"[[:space:]]*:[[:space:]]*"[^"]*node[^"]*setup\.mjs/) has_mjs = 1
+				if (line ~ /"preinstall"[[:space:]]*:[[:space:]]*"[^"]*node[^"]*setup_bun\.js/) has_bun = 1
+				if (nhooks < 3 && line ~ /"(pre|post)install"[[:space:]]*:/) { hooks = hooks line " "; nhooks++ }
+			}
+			# Without this the descriptor stays open and awk runs out after
+			# about a thousand manifests.
+			close(f)
 
-		# The exact 2026-08 signature.
-		if grep -qE '"preinstall"[[:space:]]*:[[:space:]]*"[^"]*node[^"]*setup\.mjs' "$f" 2>/dev/null; then
-			add_finding "CRITICAL" "install-hook" "$f" 'preinstall runs "node setup.mjs" — 2026-08 worm signature'
-			continue
-		fi
-		if grep -qE '"preinstall"[[:space:]]*:[[:space:]]*"[^"]*node[^"]*setup_bun\.js' "$f" 2>/dev/null; then
-			add_finding "CRITICAL" "install-hook" "$f" 'preinstall runs "node setup_bun.js" — 2025-11 worm signature'
-			continue
-		fi
-		# Generic: an install hook that fetches or evaluates code.
-		hookline="$(grep -E '"(pre|post)install"[[:space:]]*:' "$f" 2>/dev/null | head -3 | tr '\n' ' ')"
-		[ -z "$hookline" ] && continue
-		case "$hookline" in
-			*curl*|*wget*|*eval*|*'base64 -d'*|*'Invoke-WebRequest'*|*bun*|*.mjs*)
-				add_finding "MEDIUM" "install-hook" "$f" "install hook fetches or executes code: ${hookline}" ;;
+			# A "files" array that ships the dropper. This is the publisher side
+			# of the worm: the package is configured to push the artefact to the
+			# registry. The compromised core/keyv/package.json listed both
+			# setup.mjs and Math_Symbol.js for publication.
+			if (body ~ /"files":\[/ && body ~ /"(setup\.mjs|math_init\.js|Math_Symbol\.js)"/) {
+				if (body ~ /"(pre|post)install":"[^"]*(setup\.mjs|math_init\.js)/)
+					print "PUB_CRIT\t" f
+				else
+					print "PUB_HIGH\t" f
+			}
+
+			# The exact 2026-08 signature takes precedence over the 2025-11 one
+			# wherever both appear, and either suppresses the generic hook.
+			if (has_mjs) { print "CRIT_MJS\t" f; next }
+			if (has_bun) { print "CRIT_BUN\t" f; next }
+			# Generic: an install hook that fetches or evaluates code.
+			if (hooks != "") { gsub(/\t/, " ", hooks); print "HOOK\t" f "\t" hooks }
+		}
+	' "$ARTEFACT_FILES" | while IFS="$(printf '\t')" read -r kind f hookline; do
+		[ -z "${f:-}" ] && continue
+		case "$kind" in
+			PUB_CRIT)
+				add_finding "CRITICAL" "publish-manifest" "$f" 'the "files" array publishes the dropper and an install hook runs it — this package would ship the worm to the registry' ;;
+			PUB_HIGH)
+				add_finding "HIGH" "publish-manifest" "$f" 'the "files" array lists a worm artefact for publication — confirm the file is yours before publishing' ;;
+			CRIT_MJS)
+				add_finding "CRITICAL" "install-hook" "$f" 'preinstall runs "node setup.mjs" — 2026-08 worm signature' ;;
+			CRIT_BUN)
+				add_finding "CRITICAL" "install-hook" "$f" 'preinstall runs "node setup_bun.js" — 2025-11 worm signature' ;;
+			HOOK)
+				case "$hookline" in
+					*curl*|*wget*|*eval*|*'base64 -d'*|*'Invoke-WebRequest'*|*bun*|*.mjs*)
+						add_finding "MEDIUM" "install-hook" "$f" "install hook fetches or executes code: ${hookline}" ;;
+				esac ;;
 		esac
 	done
 }
