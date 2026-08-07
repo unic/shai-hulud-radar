@@ -22,7 +22,7 @@
 
 set -uo pipefail
 
-VERSION="1.8.4"
+VERSION="1.8.5"
 
 # ---------------------------------------------------------------------------
 # Locate self and the IoC set
@@ -685,8 +685,9 @@ PRUNE_SRC='-name node_modules -o -name .git -o -name .hg -o -name dist -o -name 
 # involved. Keep this list and AGENT_DIR_REGEX in step.
 AGENT_DIR_PREDICATE="-name .claude -o -name .vscode -o -name .cursor -o -name .idea \
 	-o -name .archon -o -name .windsurf -o -name .continue -o -name .gemini \
-	-o -name .aider -o -name .roo -o -name .cline -o -name .kilocode -o -name .opencode"
-AGENT_DIR_REGEX='\.(claude|vscode|cursor|idea|archon|windsurf|continue|gemini|aider|roo|cline|kilocode|opencode)/'
+	-o -name .aider -o -name .roo -o -name .cline -o -name .kilocode -o -name .opencode \
+	-o -name .codex -o -name .agents -o -name .agent -o -name .antigravity"
+AGENT_DIR_REGEX='\.(claude|vscode|cursor|idea|archon|windsurf|continue|gemini|aider|roo|cline|kilocode|opencode|codex|agents|agent|antigravity)/'
 
 # Package families to look for inside application bundles. Keep in step with
 # $AffectedFamiliesInBundle in radar.ps1.
@@ -720,10 +721,19 @@ discover() {
 	# Everything under an IDE or agent config directory, plus .github/workflows.
 	# Every directory here is an auto-run surface: the tool reads it and executes
 	# what it finds, which is exactly how the 2026-08 wave persists.
+	#
+	# The inner walk prunes node_modules as well. A dependency tree can sit under
+	# an agent directory — Claude Code puts a whole checkout in
+	# .claude/worktrees/<name>/ — and it is not an auto-run surface: the agent
+	# reads its own config, never the tree's dependencies. Enumerating it made a
+	# scan report every parser in node_modules as agent persistence, and walked
+	# tens of thousands of files to do it. The first find already covers
+	# node_modules for artefact names and manifests.
 	find "$root" \( -name .git -o -name node_modules \) -prune -o \
 		-type d \( $AGENT_DIR_PREDICATE -o -name '.github' \) -print 2>/dev/null \
 		| while IFS= read -r d; do
-			find "$d" -type f -size -"${MAX_FILE_KB}"k -print 2>/dev/null
+			find "$d" \( -name node_modules -o -name .git \) -prune -o \
+				-type f -size -"${MAX_FILE_KB}"k -print 2>/dev/null
 		done >> "$ARTEFACT_FILES"
 
 	# Source tree text files, node_modules excluded, for content signatures.
@@ -985,8 +995,17 @@ check_ide_persistence() {
 	# 4c. Any other IDE or coding-agent auto-run surface referencing the
 	# artefacts: .archon/workflows, .cursor/rules, .continue, .gemini and so on.
 	# These run on agent invocation, so a committed reference is live code.
+	#
+	# A dependency is not an auto-run surface. Discovery no longer walks
+	# node_modules under an agent directory, but the artefact-name pass still
+	# lists every package.json in the tree, so the path guard has to stand here
+	# too. Without it a single .claude/worktrees/ checkout reported 149 HIGH
+	# findings on one developer's machine: acorn, typescript, prismjs, monaco and
+	# regexpp all carry the Unicode category name Math_Symbol, and bundler output
+	# names setup.mjs. Content in node_modules is graded by check 1 and check 5.
 	grep -E "/$AGENT_DIR_REGEX" "$ARTEFACT_FILES" 2>/dev/null | while IFS= read -r f; do
 		[ -f "$f" ] || continue
+		case "$f" in */node_modules/*) continue ;; esac
 		case "$f" in */tasks.json|*/settings.json|*/settings.local.json) continue ;; esac
 		grep -qE 'setup\.mjs|math_init|Math_Symbol|bun_environment|npm-cache\.com' "$f" 2>/dev/null && \
 			add_finding "HIGH" "ide-persistence" "$f" 'IDE or coding-agent config references worm artefacts — this runs when the tool loads the directory'

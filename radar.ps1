@@ -87,7 +87,7 @@ param(
 $ErrorActionPreference = 'Continue'
 $ProgressPreference = 'SilentlyContinue'
 
-$RadarVersion = '1.8.4'
+$RadarVersion = '1.8.5'
 $SelfDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $IocDir = if ($env:HULUD_IOC_DIR) { $env:HULUD_IOC_DIR } else { Join-Path $SelfDir 'iocs' }
 $GitSince = if ($env:HULUD_GIT_SINCE) { $env:HULUD_GIT_SINCE } else { '2026-07-01' }
@@ -408,9 +408,9 @@ $SourceExtensions = @('.js', '.mjs', '.cjs', '.ts', '.mts', '.json', '.jsonc', '
 $PrunedDirs = @('node_modules', '.git', '.hg', 'dist', 'build', '.next', '.nuxt', '.turbo', 'coverage', 'vendor', '.venv', 'venv', 'target')
 $ConfigDirs = @('.claude', '.vscode', '.cursor', '.idea', '.github',
 	'.archon', '.windsurf', '.continue', '.gemini', '.aider', '.roo', '.cline',
-	'.kilocode', '.opencode')
+	'.kilocode', '.opencode', '.codex', '.agents', '.agent', '.antigravity')
 # Keep in step with $ConfigDirs, minus .github which is handled by Test-Workflows.
-$AgentDirRegex = '/\.(claude|vscode|cursor|idea|archon|windsurf|continue|gemini|aider|roo|cline|kilocode|opencode)/'
+$AgentDirRegex = '/\.(claude|vscode|cursor|idea|archon|windsurf|continue|gemini|aider|roo|cline|kilocode|opencode|codex|agents|agent|antigravity)/'
 
 $script:ArtefactFiles = New-Object System.Collections.ArrayList
 $script:SourceFiles = New-Object System.Collections.ArrayList
@@ -446,10 +446,15 @@ function Invoke-Discovery {
 		$inPruned = $false
 		foreach ($p in $PrunedDirs) { if ($segments -contains $p) { $inPruned = $true; break } }
 
-		# Artefact list: interesting names anywhere, plus everything in a config dir.
+		# Artefact list: interesting names anywhere, plus everything in a config
+		# dir that is not a dependency tree. Claude Code puts a whole checkout in
+		# .claude/worktrees/<name>/, and its node_modules is not an auto-run
+		# surface — the agent reads its own config, never the tree's
+		# dependencies. Keep this condition in step with the node_modules prune
+		# in discover() in radar.sh.
 		if ($ArtefactNames -contains $_.Name -or $_.Extension -eq '.asar') {
 			$null = $script:ArtefactFiles.Add($norm)
-		} elseif ($inConfigDir -and $_.Length -le $maxBytes) {
+		} elseif ($inConfigDir -and -not $inNodeModules -and $_.Length -le $maxBytes) {
 			$null = $script:ArtefactFiles.Add($norm)
 		}
 
@@ -643,7 +648,15 @@ function Test-IdePersistence {
 			}
 			continue
 		}
-		if ($f -match $AgentDirRegex) {
+		# A dependency is not an auto-run surface. Discovery no longer lists
+		# node_modules under an agent directory, but the artefact-name pass still
+		# lists every package.json in the tree, so the path guard has to stand
+		# here too. Without it a single .claude/worktrees/ checkout reported 149
+		# HIGH findings on one developer's machine: acorn, typescript, prismjs,
+		# monaco and regexpp all carry the Unicode category name Math_Symbol, and
+		# bundler output names setup.mjs. Content in node_modules is graded by
+		# check 1 and check 5.
+		if ($f -match $AgentDirRegex -and $f -notmatch '/node_modules/') {
 			$raw = Get-Content -LiteralPath $f -Raw -ErrorAction SilentlyContinue
 			if ($raw -and $raw -match 'setup\.mjs|math_init|Math_Symbol|bun_environment|npm-cache\.com') {
 				Add-Finding 'HIGH' 'ide-persistence' $f 'IDE or coding-agent config references worm artefacts — this runs when the tool loads the directory'

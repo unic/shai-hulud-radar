@@ -4,6 +4,57 @@ All notable changes to Shai-Hulud Radar are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.5] - 2026-08-07
+
+A developer ran a scan over two project roots and got 149 HIGH findings. Every
+one of them was the same mistake, and not one of them was a worm.
+
+### Added
+
+- **Four more coding-agent config directories: `.codex`, `.agents`, `.agent` and
+  `.antigravity`.** Codex loads project-scoped `config.toml`, hooks and rules
+  from a repository's `.codex/` once the project is trusted, which is the same
+  trust-gated auto-run shape as a VS Code `folderOpen` task. Antigravity reads
+  workspace rules from `.agents/rules`, with `.agent/rules` still supported.
+  Neither was scanned before.
+
+  Not covered, and worth knowing: `AGENTS.md`, `GEMINI.md` and `CLAUDE.md` sit at
+  the repository root rather than in an agent directory, so check 4c never sees
+  them. They are read on every session by most of these tools. Closing that gap
+  needs its own check and its own severity argument.
+
+### Fixed
+
+- **A dependency tree under an agent directory is no longer treated as agent
+  configuration.** Claude Code creates git worktrees at
+  `.claude/worktrees/<name>/`, so a whole checkout — `node_modules` included —
+  sits inside a directory the persistence check treats as an auto-run surface.
+  Check 4c then reported every file in the tree that names a worm artefact.
+  Parsers name them constantly: `Math_Symbol` is a Unicode general category, so
+  acorn, typescript, prismjs, monaco-editor, regexpp and oniguruma all match it,
+  and bundler output names `setup.mjs`. The report ran to 149 HIGH lines across
+  five projects with no infection anywhere in it.
+
+  The fix has two halves, because two passes feed the check. Discovery no longer
+  walks `node_modules` beneath an agent directory — the agent reads its own
+  config, never the tree's dependencies — which also spares the scan tens of
+  thousands of files. And check 4c skips any path containing `/node_modules/`,
+  because the artefact-name pass lists every `package.json` in the tree
+  regardless of where it sits. Content inside `node_modules` is still graded by
+  the artefact check and the signature check, which is where it belongs.
+
+  A fixture at `test-cases/infected-2026-08/.claude/worktrees/…/.cursor/rules/`
+  holds the boundary: real agent config inside a worktree still reports HIGH.
+  The exemption is for dependency trees, not for worktrees.
+
+- **Fixtures under `node_modules` are committed rather than assumed.** None of
+  the six existing ones were tracked. A global gitignore listing `node_modules`
+  is near-universal and it silently dropped them at `git add`, so a fresh clone
+  ran a weaker suite than the working copy — the motion-dom `setup.mjs` case,
+  the Unicode allowlist case and the unpacked-`.asar` case all depend on files
+  that were never in the repository. `.gitignore` now re-includes
+  `test-cases/**/node_modules/**`.
+
 ## [1.8.4] - 2026-08-07
 
 `radar.ps1 -Update` failed to parse on Windows PowerShell 5.1 with thirteen

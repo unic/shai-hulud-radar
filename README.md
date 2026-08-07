@@ -214,7 +214,7 @@ Twenty-two check identifiers, each reporting `CRITICAL`, `HIGH`, `MEDIUM` or
 | `install-hook` | CRITICAL–MEDIUM | `"preinstall": "node setup.mjs"` exactly, plus any install hook that fetches or evaluates code |
 | `publish-manifest` | CRITICAL–HIGH | A `package.json` whose `"files"` array lists `setup.mjs`, `math_init.js` or `Math_Symbol.js` — the package is configured to ship the artefact to the registry. CRITICAL when an install hook also runs it, which is the shape the compromised `core/keyv/package.json` had |
 | `trust-posture` | HIGH–INFO | `security.workspace.trust.enabled: false`, `task.allowAutomaticTasks: "on"`, and the count of projects with Claude Code trust already accepted — each removes the prompt that otherwise gates the IDE route |
-| `ide-persistence` | CRITICAL–INFO | **`.claude/` executing a script inside `.vscode/` or the reverse** — the campaign's cross-link, CRITICAL on its own; `.vscode/tasks.json` with `runOn: folderOpen` (the task label `Environment Setup` is named when present), `.claude/settings.json` command hooks, and any IDE or coding-agent config referencing worm artefacts — `.claude`, `.vscode`, `.cursor`, `.idea`, `.archon`, `.windsurf`, `.continue`, `.gemini`, `.aider`, `.roo`, `.cline`, `.kilocode`, `.opencode` |
+| `ide-persistence` | CRITICAL–INFO | **`.claude/` executing a script inside `.vscode/` or the reverse** — the campaign's cross-link, CRITICAL on its own; `.vscode/tasks.json` with `runOn: folderOpen` (the task label `Environment Setup` is named when present), `.claude/settings.json` command hooks, and any IDE or coding-agent config referencing worm artefacts — `.claude`, `.vscode`, `.cursor`, `.idea`, `.archon`, `.windsurf`, `.continue`, `.gemini`, `.aider`, `.roo`, `.cline`, `.kilocode`, `.opencode`, `.codex`, `.agents`, `.agent`, `.antigravity`. A `node_modules` tree inside one of these is a dependency, not agent config, and is graded by the artefact and signature checks instead |
 | `app-bundle` | CRITICAL–INFO | Electron `.asar` archives and installed application bundles: a packed payload, the dropper, worm content signatures in bundled code (HIGH and above only — a bundle holds the app's whole dependency tree), and affected package families shipped inside. A family hit in a bundle built before the campaign began is INFO, since it cannot carry a trojanised release |
 | `workflow` | CRITICAL–INFO | `codeql_analysis.yml` carrying worm indicators, `shai-hulud-workflow.yml`, `formatter_*.yml`, `SHA1HULUD` runners, workflows serialising the whole `secrets` context |
 | `signature` | CRITICAL–INFO | 28 content signatures: campaign markers, `npm-cache[.]com`, the Ethereum contract, the pinned Bun release, IMDS and Vault harvesting |
@@ -682,11 +682,11 @@ Verified on:
 
 | Platform | Suite | Result |
 | --- | --- | --- |
-| bash 5.2 on Alpine, BusyBox userland | `run-tests.sh` | 97/97 |
-| bash 3.2, the macOS system version | `run-tests.sh` | 97/97 |
-| bash 5.x on Debian 12 slim, GNU coreutils | `run-tests.sh` | 88/88 — no `git`, `curl` or `ps`, so those assertions skip |
-| bash 5.2 with `--network none` | `run-tests.sh` | 90/90 — the network assertions skip or assert the offline path |
-| PowerShell 7.4 on Ubuntu 22.04 arm64 | `run-tests.ps1` | 98/98, including engine parity |
+| bash 5.2 on Alpine, BusyBox userland | `run-tests.sh` | 101/101 |
+| bash 3.2, the macOS system version | `run-tests.sh` | 101/101 |
+| bash 5.x on Debian 12 slim, GNU coreutils | `run-tests.sh` | 92/92 — no `git`, `curl` or `ps`, so those assertions skip |
+| bash 5.2 with `--network none` | `run-tests.sh` | 94/94 — the network assertions skip or assert the offline path |
+| PowerShell 7.4 on Ubuntu 22.04 arm64 | `run-tests.ps1` | 102/102, including engine parity |
 
 Windows PowerShell 5.1 is a supported target but is not in that list, because no
 image ships it. Both suites assert the one property that version needs and the

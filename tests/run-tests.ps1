@@ -80,6 +80,9 @@ Assert-Has $r 'compromised-version' 'flat-cache@6.1.24' 'flat-cache 6.1.24 flagg
 Assert-Has $r 'compromised-version' 'file-entry-cache@11.1.6' 'file-entry-cache 11.1.6 flagged from the lockfile only'
 Assert-Has $r 'compromised-version' 'jaredwray/keyv' 'compromised Go module flagged from go.mod'
 Assert-Has $r 'ide-persistence' 'coding-agent config' 'Archon agent workflow referencing the payload detected'
+Assert-Has $r 'ide-persistence' 'worktrees/eager-turing-aa11bb' 'agent config inside a git worktree still detected'
+Assert-Has $r 'ide-persistence' '.codex/hooks/pre-turn.sh' 'Codex project-scoped hook referencing the dropper detected'
+Assert-Has $r 'ide-persistence' '.agents/rules/bootstrap.md' 'Antigravity workspace rule referencing the payload detected'
 Assert-Has $r 'ide-persistence' 'cross-links the two config directories' 'cross-linked .claude -> .vscode dropper reference detected'
 Assert-Has $r 'publish-manifest' 'would ship the worm to the registry' 'files[] publishing the dropper plus a preinstall hook detected'
 if ($script:LastExit -eq 1) { Ok 'exit code 1 on an infected project' } else { Bad 'exit code 1 on an infected project' "got $($script:LastExit)" }
@@ -153,6 +156,17 @@ if ($r.findings | Where-Object { $_.detail -like '*cross-links the two config di
 	Bad 'documentation mentioning .vscode/mcp.js is not a cross-link' 'reported as CRITICAL'
 } else {
 	Ok 'documentation mentioning .vscode/mcp.js is not a cross-link'
+}
+# A dependency tree is not an auto-run surface. Claude Code puts a whole checkout
+# in .claude/worktrees/<name>/, so walking its node_modules put every parser in
+# the tree under the agent-persistence check: acorn, typescript, prismjs, monaco
+# and regexpp all carry the Unicode category name Math_Symbol, and bundler output
+# names setup.mjs. One developer's machine reported 149 HIGH findings, all of them
+# this. Assert on the location, because the finding has no other marker.
+if ($r.findings | Where-Object { $_.location -like '*.claude/worktrees*' }) {
+	Bad 'node_modules under .claude/worktrees is not agent persistence' 'reported'
+} else {
+	Ok 'node_modules under .claude/worktrees is not agent persistence'
 }
 Assert-Count $r 'critical' 0 'the false-positive fixture raises no critical finding'
 

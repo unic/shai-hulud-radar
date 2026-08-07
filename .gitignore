@@ -15,3 +15,9 @@ radar-report.*
 
 .DS_Store
 Thumbs.db
+
+# Fixtures ship dependency trees on purpose: a payload inside node_modules is the
+# thing being detected. Most developers carry a global gitignore listing
+# node_modules, which would drop them from a clone, so re-include them here.
+!test-cases/**/node_modules/
+!test-cases/**/node_modules/**
