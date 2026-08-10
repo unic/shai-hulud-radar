@@ -23,6 +23,13 @@ trap 'rm -rf "$WORK"' EXIT
 PASS=0
 FAIL=0
 
+# The engine-age check reads released_epoch from the committed IoC manifest, and that
+# date only gets older. Without this pin, every `assert_count medium 0` below turns
+# red 90 days after each release, on the calendar rather than on a regression — and a
+# suite that fails for reasons no commit caused teaches people to ignore it. Section
+# 14 sets its own value per case, which is where the check is actually tested.
+export HULUD_MAX_ENGINE_AGE_DAYS=36500
+
 ok()   { PASS=$((PASS + 1)); printf '  PASS  %s\n' "$1"; }
 bad()  { FAIL=$((FAIL + 1)); printf '  FAIL  %s\n' "$1"; [ -n "${2:-}" ] && printf '        %s\n' "$2"; }
 
@@ -526,7 +533,10 @@ echo "== 13. PowerShell sources can be read by Windows PowerShell 5.1"
 # radar.ps1 shipped that way until 1.8.4. This suite cannot catch it by running the
 # script — the images carry PowerShell 7.4, which defaults to UTF-8 — so assert on
 # the bytes instead, which works in every environment including this one.
-for ps1 in "$ROOT/radar.ps1" "$ROOT/tests/run-tests.ps1"; do
+#
+# Every .ps1 in the repository is checked, found rather than listed: the hand-written
+# list this replaced would have missed get.ps1, and misses the next one too.
+for ps1 in $(find "$ROOT" -name '*.ps1' -not -path "$ROOT/test-cases/*" | sort); do
 	ps1_name="${ps1#$ROOT/}"
 	if LC_ALL=C grep -q '[^ -~	]' "$ps1"; then
 		if [ "$(head -c 3 "$ps1" | od -An -tx1 | tr -d ' \n')" = "efbbbf" ]; then
@@ -539,6 +549,178 @@ for ps1 in "$ROOT/radar.ps1" "$ROOT/tests/run-tests.ps1"; do
 		ok "$ps1_name is pure ASCII, so no encoding can misread it"
 	fi
 done
+
+echo
+echo "== 14. engine age"
+# An old engine reports clean because its checks predate the wave, so the age of the
+# tool is part of the result. No network and no file dates are involved: the age comes
+# from released_epoch in the manifest.
+#
+# The merged list is stripped for the same reason as section 11 — a developer who has
+# run --update would otherwise carry a stale packages-merged.meta into these counts.
+AGEDIR="$WORK/iocs-age"
+cp -R "$ROOT/iocs" "$AGEDIR"
+rm -f "$AGEDIR/packages-merged.txt" "$AGEDIR/packages-merged.meta"
+NOW_EPOCH="$(date -u +%s)"
+set_release_age() {
+	sed "s/^released_epoch|.*/released_epoch|$(( NOW_EPOCH - $1 * 86400 ))/" \
+		"$ROOT/iocs/manifest.txt" > "$AGEDIR/manifest.txt"
+}
+
+set_release_age 40
+HULUD_IOC_DIR="$AGEDIR" HULUD_MAX_ENGINE_AGE_DAYS=30 bash "$RADAR" --json --no-colour --no-git "$CASES/clean-project" > "$WORK/out.json" 2>/dev/null
+assert_has engine-age '40 days ago' "a release 40 days old is reported"
+assert_count medium 0 "40 days stays at INFO, below the --fail-on MEDIUM gate"
+
+# Three times the threshold escalates. MEDIUM is the documented CI gate, so it must
+# take a quarter of a year to arrive, not a month.
+set_release_age 100
+HULUD_IOC_DIR="$AGEDIR" HULUD_MAX_ENGINE_AGE_DAYS=30 bash "$RADAR" --json --no-colour --no-git "$CASES/clean-project" > "$WORK/out.json" 2>/dev/null
+assert_has engine-age '100 days ago' "a release 100 days old is reported"
+assert_count medium 1 "100 days escalates to MEDIUM"
+
+# A current release says nothing at all.
+set_release_age 0
+HULUD_IOC_DIR="$AGEDIR" HULUD_MAX_ENGINE_AGE_DAYS=30 bash "$RADAR" --json --no-colour --no-git "$CASES/clean-project" > "$WORK/out.json" 2>/dev/null
+if grep -q 'engine-age' "$WORK/out.json"; then
+	bad "a current release produces no engine-age finding" "still reported"
+else
+	ok "a current release produces no engine-age finding"
+fi
+
+# The threshold is configurable, and 5 days is silent at the default 30.
+set_release_age 5
+HULUD_IOC_DIR="$AGEDIR" HULUD_MAX_ENGINE_AGE_DAYS=4 bash "$RADAR" --json --no-colour --no-git "$CASES/clean-project" > "$WORK/out.json" 2>/dev/null
+assert_has engine-age '5 days ago' "HULUD_MAX_ENGINE_AGE_DAYS overrides the threshold"
+
+# --host-only is exactly the run a developer does on a laptop carrying an old
+# checkout, so the check cannot hang off the project-scan branch. That mistake was
+# already made once, with the package-cache check.
+set_release_age 40
+HULUD_IOC_DIR="$AGEDIR" HULUD_MAX_ENGINE_AGE_DAYS=30 bash "$RADAR" --host-only --json --no-colour > "$WORK/out.json" 2>/dev/null
+assert_has engine-age '40 days ago' "the age is reported in --host-only mode too"
+
+# An IoC set predating the key must not abort the run: the check is advisory.
+grep -v '^released_epoch|' "$ROOT/iocs/manifest.txt" > "$AGEDIR/manifest.txt"
+HULUD_IOC_DIR="$AGEDIR" HULUD_MAX_ENGINE_AGE_DAYS=30 bash "$RADAR" --json --no-colour --no-git "$CASES/clean-project" > "$WORK/out.json" 2>"$WORK/err.txt"
+if grep -q '"findings"' "$WORK/out.json" && [ ! -s "$WORK/err.txt" ]; then
+	ok "a manifest with no released_epoch scans normally and says nothing"
+else
+	bad "a manifest with no released_epoch scans normally and says nothing" "$(head -3 "$WORK/err.txt")"
+fi
+
+echo
+echo "== 15. release consistency"
+# Versions 1.8.3, 1.8.4 and 1.8.5 were released in the CHANGELOG and never tagged, so
+# `releases/latest` served 1.8.2 and every "get the newest" path handed out an engine
+# three fixes behind. The release workflow now refuses that, and these assertions fail
+# locally first, before the push.
+SH_VERSION="$(sed -n 's/^VERSION="\(.*\)"$/\1/p' "$ROOT/radar.sh" | head -1)"
+PS_VERSION="$(sed -n "s/^\\\$RadarVersion = '\(.*\)'\$/\1/p" "$ROOT/radar.ps1" | head -1)"
+if [ -n "$SH_VERSION" ] && [ "$SH_VERSION" = "$PS_VERSION" ]; then
+	ok "both engines report the same version ($SH_VERSION)"
+else
+	bad "both engines report the same version" "radar.sh=$SH_VERSION radar.ps1=$PS_VERSION"
+fi
+if grep -q "^## \[$SH_VERSION\]" "$ROOT/CHANGELOG.md"; then
+	ok "CHANGELOG.md has an entry for $SH_VERSION"
+else
+	bad "CHANGELOG.md has an entry for $SH_VERSION" "no '## [$SH_VERSION]' heading"
+fi
+REL_EPOCH="$(sed -n 's/^released_epoch|\([0-9]*\)$/\1/p' "$ROOT/iocs/manifest.txt" | head -1)"
+if [ -n "$REL_EPOCH" ] && [ "$REL_EPOCH" -le "$NOW_EPOCH" ]; then
+	ok "iocs/manifest.txt carries a released_epoch that is not in the future"
+else
+	bad "iocs/manifest.txt carries a released_epoch that is not in the future" "got '${REL_EPOCH:-none}'"
+fi
+# get.sh is fetched by strangers and piped straight into /bin/sh, which is dash on
+# Debian and BusyBox ash on Alpine. A bashism reaches them as a syntax error.
+if sh -n "$ROOT/get.sh" 2>"$WORK/shn.txt"; then
+	ok "get.sh parses as POSIX sh"
+else
+	bad "get.sh parses as POSIX sh" "$(head -3 "$WORK/shn.txt")"
+fi
+for forbidden in 'read -r' 'read ' '\[\[' 'BASH_SOURCE' 'local '; do
+	if grep -qE "^[[:space:]]*$forbidden" "$ROOT/get.sh"; then
+		bad "get.sh avoids '$forbidden'" "present — it must not read stdin (that is the curl pipe) and must not use bash-only syntax"
+	else
+		ok "get.sh avoids '$forbidden'"
+	fi
+done
+
+echo
+echo "== 16. the bootstrap installs and runs a release"
+# The front door for anyone who has not cloned the repository. HULUD_ASSET_DIR takes
+# the archive from disk instead of the network, so download, checksum, unpack and exec
+# are all exercised offline. Without a test hook the only proof would be a real
+# release, which is the wrong place to discover a broken bootstrap.
+BOOT_SHA=""
+if command -v sha256sum >/dev/null 2>&1; then BOOT_SHA="sha256sum"
+elif command -v shasum >/dev/null 2>&1; then BOOT_SHA="shasum -a 256"
+elif command -v openssl >/dev/null 2>&1; then BOOT_SHA="openssl-dgst"
+fi
+if [ -z "$BOOT_SHA" ] || ! command -v tar >/dev/null 2>&1; then
+	echo "  SKIP  bootstrap (no tar or no SHA-256 tool)"
+else
+	BOOT_V="9.9.9"
+	BOOT_BASE="shai-hulud-radar-$BOOT_V"
+	mkdir -p "$WORK/stage/$BOOT_BASE" "$WORK/assets"
+	cp "$ROOT/radar.sh" "$ROOT/radar.ps1" "$ROOT/get.sh" "$ROOT/get.ps1" "$WORK/stage/$BOOT_BASE/"
+	cp -R "$ROOT/iocs" "$WORK/stage/$BOOT_BASE/iocs"
+	rm -f "$WORK/stage/$BOOT_BASE"/iocs/packages-merged.*
+	( cd "$WORK/stage" && tar -czf "$WORK/assets/$BOOT_BASE.tar.gz" "$BOOT_BASE" )
+	if [ "$BOOT_SHA" = "openssl-dgst" ]; then
+		( cd "$WORK/assets" && openssl dgst -sha256 "$BOOT_BASE.tar.gz" | sed 's/.*[= ]//' > "$BOOT_BASE.tar.gz.sha256" )
+	else
+		( cd "$WORK/assets" && $BOOT_SHA "$BOOT_BASE.tar.gz" > "$BOOT_BASE.tar.gz.sha256" )
+	fi
+
+	if HULUD_ASSET_DIR="$WORK/assets" HULUD_VERSION="$BOOT_V" HULUD_CACHE="$WORK/cache" \
+		HULUD_NO_UPDATE=1 sh "$ROOT/get.sh" --version > "$WORK/boot.txt" 2>"$WORK/boot-err.txt"
+	then
+		if grep -q "radar.sh $SH_VERSION" "$WORK/boot.txt"; then
+			ok "get.sh verifies, unpacks and runs the archive"
+		else
+			bad "get.sh verifies, unpacks and runs the archive" "$(head -3 "$WORK/boot.txt") / $(head -2 "$WORK/boot-err.txt")"
+		fi
+	else
+		bad "get.sh verifies, unpacks and runs the archive" "$(head -4 "$WORK/boot-err.txt")"
+	fi
+
+	# stdout is the report and nothing else, or `curl … | sh -s -- --json | jq .`
+	# breaks on the bootstrap's own chatter.
+	HULUD_ASSET_DIR="$WORK/assets" HULUD_VERSION="$BOOT_V" HULUD_CACHE="$WORK/cache" \
+		HULUD_NO_UPDATE=1 sh "$ROOT/get.sh" --json --no-colour --no-git "$CASES/clean-project" \
+		> "$WORK/boot.json" 2>/dev/null
+	if head -1 "$WORK/boot.json" | grep -q '^{$' && grep -q '"tool": "shai-hulud-radar"' "$WORK/boot.json"; then
+		ok "the bootstrap keeps its own output off stdout"
+	else
+		bad "the bootstrap keeps its own output off stdout" "$(head -2 "$WORK/boot.json")"
+	fi
+
+	# Findings must still exit 1 through the bootstrap: exit 1 means findings, and a
+	# wrapper that swallows it turns a CI gate into decoration.
+	HULUD_ASSET_DIR="$WORK/assets" HULUD_VERSION="$BOOT_V" HULUD_CACHE="$WORK/cache" \
+		HULUD_NO_UPDATE=1 sh "$ROOT/get.sh" --json --no-colour --no-git "$CASES/infected-2026-08" \
+		>/dev/null 2>&1 && BOOT_RC=0 || BOOT_RC=$?
+	if [ "$BOOT_RC" = "1" ]; then
+		ok "the engine's exit code survives the bootstrap"
+	else
+		bad "the engine's exit code survives the bootstrap" "expected 1, got $BOOT_RC"
+	fi
+
+	# A tampered archive must never reach the cache. This is the assertion that makes
+	# the one-liner defensible at all.
+	printf '%s  %s\n' 0000000000000000000000000000000000000000000000000000000000000000 "$BOOT_BASE.tar.gz" \
+		> "$WORK/assets/$BOOT_BASE.tar.gz.sha256"
+	HULUD_ASSET_DIR="$WORK/assets" HULUD_VERSION="$BOOT_V" HULUD_CACHE="$WORK/cache2" \
+		HULUD_NO_UPDATE=1 sh "$ROOT/get.sh" --version >/dev/null 2>"$WORK/boot-err.txt" && BOOT_RC=0 || BOOT_RC=$?
+	if [ "$BOOT_RC" = "3" ] && grep -q 'checksum mismatch' "$WORK/boot-err.txt" && [ ! -d "$WORK/cache2/$BOOT_V" ]; then
+		ok "a checksum mismatch stops the bootstrap and leaves nothing cached"
+	else
+		bad "a checksum mismatch stops the bootstrap and leaves nothing cached" "rc=$BOOT_RC $(head -2 "$WORK/boot-err.txt")"
+	fi
+fi
 
 echo
 echo "----------------------------------------"

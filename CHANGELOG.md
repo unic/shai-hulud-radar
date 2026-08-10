@@ -4,6 +4,90 @@ All notable changes to Shai-Hulud Radar are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.0] - 2026-08-10
+
+Versions 1.8.3, 1.8.4 and 1.8.5 were released in this file and never tagged. For
+three weeks `releases/latest` served 1.8.2, so every path that resolves "the newest
+version" — `gh release`, a Renovate pin, a colleague following the README — handed
+out an engine three fixes behind, including the one that stopped 149 false HIGH
+findings. The tool is now used outside Unic, where nobody will notice that on our
+behalf. This release closes both halves of the problem: releases cut themselves, and
+a copy that has fallen behind says so.
+
+### Added
+
+- **A one-line install and run, for every platform.** `get.sh` and `get.ps1` resolve
+  the newest release, verify its SHA-256, cache it under `~/.cache/shai-hulud-radar`
+  or `%LOCALAPPDATA%`, refresh the compromised package list, and exec the engine with
+  whatever arguments they were given.
+
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/unic/shai-hulud-radar/main/get.sh | sh -s -- --host ~/Sites
+  ```
+
+  `radar.sh` cannot be piped into a shell — it resolves `iocs/` from its own
+  directory, and a piped script has no directory — so a bootstrap was the only route
+  to a genuine one-liner. Each rule it follows is load-bearing: POSIX `sh`, because
+  `/bin/sh` is dash on Debian and BusyBox ash on Alpine; never reads stdin, because
+  under `curl | sh` stdin *is* the script; every message to stderr, so
+  `… | sh -s -- --json | jq .` still works; and `exec`, so exit 1 still means
+  findings. `get.ps1` stays pure ASCII rather than carrying a BOM, because text
+  fetched over HTTP and piped into `iex` has no BOM to rely on, and it forwards
+  through `$args` because a declared `param()` block would swallow `-HostChecks`
+  instead of passing it on.
+
+  Piping a script from the network into a shell is worth stating plainly in a tool
+  about supply-chain compromise, so the README says what it trusts, every release
+  publishes the SHA-256 of `get.sh` in its notes, and the two-step alternative sits
+  beside the one-liner. The archive is checked against the `.sha256` published next
+  to it, and a mismatch stops the run before anything is unpacked — asserted by both
+  suites, including that nothing reaches the cache.
+
+- **`engine-age`: every scan reports how old its own engine is.** INFO past 30 days,
+  MEDIUM past 90, with `HULUD_MAX_ENGINE_AGE_DAYS` moving both. The date comes from
+  the new `released_epoch` in `iocs/manifest.txt`, so the check needs no network,
+  works air-gapped, and reads the same from a clone, a release archive or the
+  container image. File timestamps cannot serve: a clone stamps checkout time, so
+  every clone would look new.
+
+  MEDIUM is deliberately delayed. `--fail-on MEDIUM` is a documented CI gate, and
+  unlike `ioc-freshness` this cannot be cleared by `--update` — only by upgrading —
+  so a pinned pipeline gets a quarter of visible warning before it goes red.
+
+  **The tool still does not update itself, and will not.** A scanner that rewrites
+  its own executable code is exactly what `install-hook` and `ide-persistence`
+  report; reaching the network on every run would break the guarantee that only
+  `--update` and `--verify` do; and a `--fail-on` gate whose engine changes
+  mid-pipeline is not a gate. Reporting the age costs nothing and asks the human.
+
+### Changed
+
+- **`release-image.yml` is now `release.yml`, and a merge to `main` cuts the
+  release.** It validates that both engines agree on the version, that `CHANGELOG.md`
+  has an entry for it, and that `released_epoch` is no more than seven days old; runs
+  the shell suite; then, if that version has no release yet, runs the PowerShell
+  suite, creates the tag, publishes a `.tar.gz` and a `.zip` with their SHA-256 sums,
+  pushes the image, and proves the one-liner resolves the new version.
+
+  It has to be one workflow: a tag pushed with the built-in `GITHUB_TOKEN` triggers
+  no further workflow, so a separate tag-triggered publisher would never have fired —
+  which is one reason the old one did not. The gate tests the *release* rather than
+  the tag, so a tag left behind by a half-finished run gets finished by the next push
+  instead of skipped for ever. The shell suite now runs on every push to `main`,
+  which is this repository's only CI.
+
+  The release archives deliberately exclude `tests/` and `test-cases/`: the fixtures
+  are named after the payload, so an archive carrying them would trip the
+  downloader's own scanner and EDR.
+
+- **The encoding assertion now finds every `.ps1` instead of naming two.** The
+  hand-written list would have missed `get.ps1`, and would miss the next one too.
+
+- Both suites pin `HULUD_MAX_ENGINE_AGE_DAYS=36500`, because `released_epoch` only
+  gets older and every `assert_count medium 0` would otherwise fail on the calendar,
+  90 days after each release, with no commit behind it. The engine-age sections set
+  their own values.
+
 ## [1.8.5] - 2026-08-07
 
 A developer ran a scan over two project roots and got 149 HIGH findings. Every

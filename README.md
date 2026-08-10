@@ -26,6 +26,46 @@ behind `osv.dev`, which carries malicious-package advisories under `MAL-` IDs.
 
 ## Get it and run it
 
+One line, no clone, always the current release. It resolves the newest release,
+checks its SHA-256, caches it under `~/.cache/shai-hulud-radar` and refreshes the
+compromised package list before scanning:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/unic/shai-hulud-radar/main/get.sh | sh -s -- --host ~/Sites
+```
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/unic/shai-hulud-radar/main/get.ps1))) -HostChecks C:\Sites
+```
+
+```bash
+docker run --rm -v "$PWD:/scan:ro" ghcr.io/unic/shai-hulud-radar:latest /scan
+```
+
+Everything after `--` goes to the engine untouched, so every option below works:
+`--json`, `--host-only`, `--fail-on MEDIUM`, a list of paths. The bootstrap writes
+its own messages to stderr and nothing else, so `… | sh -s -- --json | jq .` is
+safe, and the engine's exit code survives.
+
+**What the one-liner trusts, and how to check it.** Piping a script from the
+network into a shell trusts GitHub and the `unic` organisation — worth stating
+plainly in a tool about supply-chain compromise. `get.sh` is served from an
+unpinned branch, which is the one thing the URL cannot prove, so every release
+publishes the SHA-256 of `get.sh` in its notes. To verify before running:
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/unic/shai-hulud-radar/main/get.sh
+less get.sh                                     # 253 lines, half of them comments
+shasum -a 256 get.sh                            # compare with the latest release notes
+sh get.sh --host ~/Sites
+```
+
+The archive it downloads is checked against the `.sha256` published beside it, and a
+mismatch stops the run before anything is unpacked. Pin a version with
+`HULUD_VERSION=1.9.0`, and skip the package-list refresh with `HULUD_NO_UPDATE=1`.
+
+### Or clone it
+
 ```bash
 git clone https://github.com/unic/shai-hulud-radar.git
 cd shai-hulud-radar
@@ -42,6 +82,11 @@ cd shai-hulud-radar
 .\radar.ps1 -Update               # 1. fetch the compromised package list — do this first
 .\radar.ps1 -Host C:\Sites        # 2. scan every project plus this machine
 ```
+
+A clone is the right choice for CI, for an air-gapped host, and for anyone who
+wants to read the whole thing first. It is also the copy people forget to update,
+which is why every scan reports the age of the engine that produced it — see
+[The age of the tool itself](#the-age-of-the-tool-itself).
 
 **Run `--update` before your first scan.** Without it only the committed seed list
 is used — 42 confirmed versions out of roughly 1,381 — and version matching will
@@ -113,11 +158,22 @@ Exit codes: `0` clean, `1` findings at or above `--fail-on`, `2` usage error,
 | --- | --- |
 | `HULUD_IOC_DIR` | Use an alternative IoC set instead of `./iocs` |
 | `HULUD_MAX_IOC_AGE_DAYS` | Staleness threshold for the merged package list. Default 7 |
+| `HULUD_MAX_ENGINE_AGE_DAYS` | Age at which this copy of the tool reports itself as old, at INFO. Three times it escalates to MEDIUM. Default 30 |
 | `HULUD_GIT_SINCE` | Widen the git history window. Default `2026-07-01` |
 | `HULUD_TIMING` | Set to `1` for the effect of `--timing` / `-Timing` |
 | `HULUD_NPM_CACHE` | Search this npm cache instead of the default locations. Makes the cache check testable |
 | `HULUD_PS_COMMAND` | Process-lister to use instead of `ps`. Needed on a host without procps, and used by the suites to inject a known process list |
 | `NO_COLOR` | Honoured, same as `--no-colour` |
+
+The bootstrap scripts `get.sh` and `get.ps1` read four more:
+
+| Environment variable | Effect |
+| --- | --- |
+| `HULUD_VERSION` | Install this version instead of the newest release |
+| `HULUD_CACHE` | Cache directory. Default `$XDG_CACHE_HOME/shai-hulud-radar`, or `%LOCALAPPDATA%\shai-hulud-radar` |
+| `HULUD_NO_UPDATE` | Set to `1` to skip the compromised-package-list refresh |
+| `HULUD_SKIP_VERIFY` | Set to `1` to proceed when the archive's SHA-256 cannot be checked. Last resort |
+| `HULUD_ASSET_DIR` | Take the archive from this directory instead of the network. Exists so the suites can exercise the bootstrap offline |
 
 ---
 
@@ -231,6 +287,7 @@ Twenty-two check identifiers, each reporting `CRITICAL`, `HIGH`, `MEDIUM` or
 | `credential-exposure` | INFO | Which credentials on this host a preinstall script could read — the rotation list once a hit is confirmed |
 | `context` | INFO | Whether the scan ran in a container or in CI, which changes what a hit means |
 | `ioc-freshness` | MEDIUM–INFO | The compromised package list is stale or seed-only. See [Keeping the compromised package list current](#keeping-the-compromised-package-list-current) |
+| `engine-age` | MEDIUM–INFO | This copy of the tool is over 30 days old, and over 90 at MEDIUM. Offline: the date comes from the IoC manifest. See [The age of the tool itself](#the-age-of-the-tool-itself) |
 
 ### Why a filename is not a verdict
 
@@ -315,6 +372,15 @@ Nothing in this repository executes code it finds. The scanner image carries no
 Node.js runtime, so a payload it discovers cannot run there.
 
 ### Run it in a container
+
+Pull the published image and skip the build:
+
+```bash
+docker run --rm -v "$PWD:/scan:ro" ghcr.io/unic/shai-hulud-radar:latest /scan
+```
+
+Or build it yourself — the examples below use the local tag, and every one of them
+works the same against `ghcr.io/unic/shai-hulud-radar:latest`:
 
 ```bash
 docker build -f deploy/Dockerfile -t shai-hulud-radar .
@@ -402,24 +468,22 @@ Only `deploy/k8s-cronjob.yaml` needs a registry. Every other path — both engin
 `scan-containers.sh`, `scan-k8s.sh`, the CI templates — clones the repository and
 runs the script, so skip this unless you want recurring in-cluster scans.
 
-`.github/workflows/release-image.yml` builds and pushes the image to GitHub
-Container Registry. It is live in this repository — unlike the templates in `ci/`,
-which are for consumer repositories to scan their own code. Publish a version by
-tagging it:
-
-```bash
-git tag v1.8.2 && git push origin v1.8.2     # or: gh workflow run release-image.yml
-```
+`.github/workflows/release.yml` builds and pushes the image to GitHub Container
+Registry, as one step of cutting a release. It is live in this repository — unlike
+the templates in `ci/`, which are for consumer repositories to scan their own code.
+Publishing is not a separate act: bump `VERSION`, write the CHANGELOG entry, merge
+to `main`, and the workflow tags, publishes the archives and pushes the image. See
+[Releasing a change](#releasing-a-change).
 
 Until a version has been published the manifest fails with `ImagePullBackOff`,
 because a tag that has never been built does not exist.
 
-No personal access token is involved: a workflow's built-in `GITHUB_TOKEN` can
-write packages once `permissions: packages: write` is declared. Pushing from a
-laptop instead would need a PAT with `write:packages` — one more secret to hold and
-rotate. The workflow builds `linux/amd64` and `linux/arm64`, runs the test suite
-first, and refuses to publish unless the tag matches `VERSION` in `radar.sh`, so an
-image can always be traced to the engine inside it.
+No personal access token is involved: a workflow's built-in `GITHUB_TOKEN` can write
+packages and push a tag once `permissions` declares it. Pushing from a laptop instead
+would need a PAT with `write:packages` — one more secret to hold and rotate. The
+workflow builds `linux/amd64` and `linux/arm64`, runs the suites first, and refuses
+to publish unless `radar.sh` and `radar.ps1` agree on the version, so an image can
+always be traced to the engine inside it.
 
 To use a registry you already run — an ACR, for instance — change the two `image:`
 fields in the manifest and ignore the workflow entirely.
@@ -428,9 +492,11 @@ fields in the manifest and ignore the workflow entirely.
 changes engine is a scan whose findings cannot be attributed. Bump the manifest
 deliberately when you publish.
 
-While the repository is private the image is too, so the namespace needs a pull
-secret and the pod spec must name it — there is a commented `imagePullSecrets`
-block in the manifest:
+A GHCR package's visibility is a separate setting from the repository's, and a
+package starts private even when the repository is public. If `docker pull` returns
+`403` anonymously, either make the package public in its settings, or give the
+namespace a pull secret and name it in the pod spec — there is a commented
+`imagePullSecrets` block in the manifest:
 
 ```bash
 kubectl -n security create secret docker-registry ghcr \
@@ -515,6 +581,35 @@ count, and each feed's SHA-256. Every scan reads it:
 | Fresh | nothing |
 
 Change the threshold with `HULUD_MAX_IOC_AGE_DAYS`.
+
+### The age of the tool itself
+
+The list is not the only thing that goes stale. Each wave changes the mechanism, so
+the checks change too — and a scanner one wave behind returns clean, which is worse
+than no scanner, because someone believes it. Versions 1.8.3, 1.8.4 and 1.8.5 were
+never tagged, so for weeks `releases/latest` served 1.8.2 and every "get me the
+newest" path handed out an engine three fixes behind.
+
+So every scan reports how old its own engine is:
+
+| Age of this copy | Finding |
+| --- | --- |
+| Up to 30 days | nothing |
+| Over 30 days | INFO — fetch the current release |
+| Over 90 days | MEDIUM — trips a `--fail-on MEDIUM` gate |
+
+Change the threshold with `HULUD_MAX_ENGINE_AGE_DAYS`; the MEDIUM step follows at
+three times whatever you set. The date comes from `released_epoch` in
+`iocs/manifest.txt`, so the check needs no network, works air-gapped, and reads the
+same in a clone, a release archive and the container image. File timestamps cannot
+serve here: a clone stamps checkout time, so every clone would look new.
+
+**The tool does not update itself, and will not.** A scanner that rewrites its own
+executable code is precisely the behaviour `install-hook` and `ide-persistence`
+report. Reaching the network on every run would also break the guarantee that only
+`--update` and `--verify` do, and a `--fail-on` gate whose engine changes
+mid-pipeline is not a gate. Upgrading is one command — the one-liner at the top of
+this file, or `git pull` — and staying current is worth a MEDIUM once a quarter.
 
 Both the merged list and its `.meta` are git-ignored: they are local state. A
 committed `.meta` would make every fresh clone claim a refresh it never performed
@@ -682,20 +777,25 @@ Verified on:
 
 | Platform | Suite | Result |
 | --- | --- | --- |
-| bash 5.2 on Alpine, BusyBox userland | `run-tests.sh` | 101/101 |
-| bash 3.2, the macOS system version | `run-tests.sh` | 101/101 |
-| bash 5.x on Debian 12 slim, GNU coreutils | `run-tests.sh` | 92/92 — no `git`, `curl` or `ps`, so those assertions skip |
-| bash 5.2 with `--network none` | `run-tests.sh` | 94/94 — the network assertions skip or assert the offline path |
-| PowerShell 7.4 on Ubuntu 22.04 arm64 | `run-tests.ps1` | 102/102, including engine parity |
+| bash 5.2 on Alpine, BusyBox userland, with `git` and `curl` added | `run-tests.sh` | 124/124 |
+| bash 5.2 on Alpine, as the image ships | `run-tests.sh` | 123/123 — no `git`, so that assertion skips |
+| bash 3.2, the macOS system version | `run-tests.sh` | 123/123 |
+| macOS natively, system bash 3.2 with `git`, `curl` and `ps` present | `run-tests.sh` | 124/124 — nothing skips |
+| bash 5.x on Debian 12 slim, GNU coreutils | `run-tests.sh` | 114/114 — no `git`, `curl` or `ps`, so those assertions skip |
+| bash 5.2 with `--network none` | `run-tests.sh` | 116/116 — the network assertions skip or assert the offline path |
+| PowerShell 7.4 on Ubuntu 22.04 arm64 | `run-tests.ps1` | 120/120, including engine parity |
 
 Windows PowerShell 5.1 is a supported target but is not in that list, because no
 image ships it. Both suites assert the one property that version needs and the
-others do not: `radar.ps1` and `tests/run-tests.ps1` open with a UTF-8 BOM. 5.1
+others do not: every `.ps1` in the repository is either pure ASCII or opens with a
+UTF-8 BOM. 5.1
 decodes a BOM-less script with the ANSI code page rather than UTF-8, and the
-engine does this for source files, not only for `Get-Content`. Both files carry
-em-dashes, which arrive under ANSI as `â€”` — and U+201D is a closing double quote
-to the tokenizer, so every string holding one ends early and the file will not
-parse. Keep the BOM on any `.ps1` here that stops being pure ASCII.
+engine does this for source files, not only for `Get-Content`. `radar.ps1` and
+`tests/run-tests.ps1` carry em-dashes, which arrive under ANSI as `â€”` — and U+201D
+is a closing double quote to the tokenizer, so every string holding one ends early
+and the file will not parse. Keep the BOM on any `.ps1` here that stops being pure
+ASCII. `get.ps1` takes the other route and stays ASCII, because text fetched over
+HTTP and piped into `iex` carries no BOM to rely on.
 
 The counts differ by environment because assertions that need a missing tool skip
 rather than fail. The two suites also differ from each other by design:
@@ -718,6 +818,34 @@ fixture's own hash into a temporary IoC set instead.
 3. If the wave introduces a new *mechanism* rather than new names, add a check
    function to both engines and a fixture plus assertions to both suites.
 4. Bump `ioc_set_version` in `iocs/manifest.txt`.
+
+### Releasing a change
+
+Releasing is a merge, not a ritual. Bump these four together in one commit:
+
+| What | Where |
+| --- | --- |
+| `VERSION` | `radar.sh` |
+| `$RadarVersion` | `radar.ps1` |
+| `released_epoch` | `iocs/manifest.txt` — the epoch of the release day |
+| `## [VERSION]` entry | `CHANGELOG.md` |
+
+Then merge to `main`. `.github/workflows/release.yml` validates all four, runs both
+suites, creates the tag, publishes the release archives with their SHA-256 sums,
+pushes the image, and proves the one-liner resolves the new version. A push whose
+version is already released runs the shell suite and stops there.
+
+The workflow refuses to publish when the two engines disagree on the version, when
+the CHANGELOG entry is missing, or when `released_epoch` is more than seven days old
+— a forgotten epoch would date every user's copy from the previous release and so
+report the wrong age. All four checks also run in both suites, so the drift surfaces
+locally before the push.
+
+Do not tag by hand. A tag pushed with the built-in `GITHUB_TOKEN` cannot trigger
+another workflow, which is why tagging and publishing live in the same run; a
+hand-pushed tag would produce a tag with no release behind it. If that happens, the
+next push to `main` repairs it, because the gate tests the release rather than the
+tag.
 
 ---
 
