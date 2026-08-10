@@ -203,7 +203,10 @@ if (-not $version) {
 	if ($version) {
 		Write-Note "cannot reach GitHub to resolve the newest release -- running the cached $version instead"
 	} else {
-		Stop-WithError 'cannot resolve the newest release and nothing is cached. With no network, clone the repository or pin HULUD_VERSION against a populated cache'
+		# Two very different causes, and blaming the network for the other one sends
+		# people to check their proxy when the repository simply has no release yet.
+		# That was the state on the day this script was written.
+		Stop-WithError 'cannot resolve a release to install, and nothing is cached. Either GitHub is unreachable from here, or the repository has no published release yet -- check https://github.com/unic/shai-hulud-radar/releases and clone it if that page is empty. Pin a known version with HULUD_VERSION, or point HULUD_CACHE at a populated cache'
 	}
 }
 

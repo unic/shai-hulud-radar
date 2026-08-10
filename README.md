@@ -39,8 +39,15 @@ curl -fsSL https://raw.githubusercontent.com/unic/shai-hulud-radar/main/get.sh |
 ```
 
 ```bash
-docker run --rm -v "$PWD:/scan:ro" ghcr.io/unic/shai-hulud-radar:latest /scan
+docker run --rm -v "$PWD:/scan:ro" alpine:3.20 sh -c \
+  'apk add -q bash && wget -qO- https://raw.githubusercontent.com/unic/shai-hulud-radar/main/get.sh | sh -s -- /scan'
 ```
+
+The container form needs no registry and no clone — a public base image plus the
+bootstrap. A prebuilt image exists at `ghcr.io/unic/shai-hulud-radar`, but Unic's
+organisation policy keeps GHCR packages private, so pulling it needs
+`docker login ghcr.io` with a token carrying `read:packages`. See
+[Run it in a container](#run-it-in-a-container).
 
 Everything after `--` goes to the engine untouched, so every option below works:
 `--json`, `--host-only`, `--fail-on MEDIUM`, a list of paths. The bootstrap writes
@@ -373,14 +380,26 @@ Node.js runtime, so a payload it discovers cannot run there.
 
 ### Run it in a container
 
-Pull the published image and skip the build:
+Three ways in, in order of how little they ask of you.
+
+**No registry, no clone.** A public base image and the bootstrap:
 
 ```bash
+docker run --rm -v "$PWD:/scan:ro" alpine:3.20 sh -c \
+  'apk add -q bash && wget -qO- https://raw.githubusercontent.com/unic/shai-hulud-radar/main/get.sh | sh -s -- /scan'
+```
+
+**The published image, if you can authenticate.** Unic's organisation policy keeps
+GHCR packages private — the visibility setting is disabled for administrators to
+change — so this needs a token with `read:packages`:
+
+```bash
+gh auth token | docker login ghcr.io -u YOUR_GITHUB_USER --password-stdin
 docker run --rm -v "$PWD:/scan:ro" ghcr.io/unic/shai-hulud-radar:latest /scan
 ```
 
-Or build it yourself — the examples below use the local tag, and every one of them
-works the same against `ghcr.io/unic/shai-hulud-radar:latest`:
+**Build it yourself.** The examples below use the local tag, and every one of them
+works the same against `ghcr.io/unic/shai-hulud-radar:latest` once you are logged in:
 
 ```bash
 docker build -f deploy/Dockerfile -t shai-hulud-radar .
@@ -492,11 +511,12 @@ fields in the manifest and ignore the workflow entirely.
 changes engine is a scan whose findings cannot be attributed. Bump the manifest
 deliberately when you publish.
 
-A GHCR package's visibility is a separate setting from the repository's, and a
-package starts private even when the repository is public. If `docker pull` returns
-`403` anonymously, either make the package public in its settings, or give the
-namespace a pull secret and name it in the pod spec — there is a commented
-`imagePullSecrets` block in the manifest:
+**The image is private, and cannot currently be made public.** A GHCR package's
+visibility is a separate setting from the repository's, and in the `unic`
+organisation that setting is disabled: *"Setting is disabled by organization
+administrators."* So an anonymous `docker pull` returns `403` even though this
+repository is public, and the namespace needs a pull secret named in the pod spec —
+there is a commented `imagePullSecrets` block in the manifest:
 
 ```bash
 kubectl -n security create secret docker-registry ghcr \
