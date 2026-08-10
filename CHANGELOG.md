@@ -62,6 +62,22 @@ a copy that has fallen behind says so.
 
 ### Fixed
 
+- **Two assertions had never actually run anywhere but one laptop.** The first CI run
+  in this repository's history failed three assertions, none of them new, all for the
+  same reason: the fixture existed only in a working copy.
+
+  `test-cases/broken-git/.git` was a file — git cannot track a path named `.git`, and
+  refuses without an error — so section 8b asserted against a fixture no clone had.
+  And `app-bundles/dated` was backdated by hand, but git stores no mtime, so a fresh
+  checkout stamps today's date and the "pre-campaign" bundle read as built today,
+  taking two more assertions with it. Both tests now build what they need in their
+  temp directory.
+
+  New in both suites: every file under `test-cases/` must be tracked, and each named
+  fixture must exist. That is the third time a working copy has run a stronger suite
+  than a clone — after the `~/.gitignore` `node_modules` case in 1.8.5 — and the first
+  time the repository can detect it.
+
 - **The image no longer ships the builder's own compromised-package list.**
   `deploy/Dockerfile` does `COPY iocs`, and there was no `.dockerignore`, so an image
   built on a workstation baked in that developer's `packages-merged.txt` and a

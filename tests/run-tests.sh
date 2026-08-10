@@ -203,9 +203,16 @@ assert_has malicious-file 'worm indicators present in the file' "setup.mjs carry
 
 echo
 echo "== 5e. application bundle dating and family boundaries"
-# Fixture is backdated to 2025-10-06, ten months before the campaign, and contains
-# cacheable-lookup, which is NOT in the affected family.
-rc="$(scan "$CASES/app-bundles/dated" --no-git)"
+# The bundle must predate the campaign, and the date has to be set here rather than
+# carried by the fixture: git stores no mtime, so a fresh clone stamps checkout time
+# on every file and the bundle reads as built today. The fixture was backdated by
+# hand in one working copy, which passed there and failed the first time CI ran.
+#
+# The copy also keeps the suite from writing to the repository.
+DATED="$WORK/dated"
+cp -R "$CASES/app-bundles/dated" "$DATED"
+find "$DATED" -type f -exec touch -t 202510060000 {} +
+rc="$(scan "$DATED" --no-git)"
 assert_has app-bundle 'before the campaign began' "a bundle predating the campaign is reported at INFO, not MEDIUM"
 assert_count medium 0 "a pre-campaign bundle raises no medium finding"
 if awk -v c='"check": "app-bundle"' 'index($0, c) > 0' "$WORK/out.json" | grep -q 'node_modules/cacheable '; then
@@ -289,8 +296,17 @@ echo
 echo "== 8b. an unreadable repository is reported, not treated as clean"
 # A .git that git refuses. Without a probe the branch and commit loops yield
 # nothing and the check still counts as run, so the repository reads as clean.
+#
+# The broken .git is written here, not committed: git cannot track a path named
+# `.git` and refuses without saying so, so `test-cases/broken-git/.git` existed in
+# exactly one working copy and in no clone. This assertion passed locally and failed
+# the first time CI ran it, for the whole time it existed.
 if command -v git >/dev/null 2>&1; then
-	bash "$RADAR" --json --no-colour "$CASES/broken-git" > "$WORK/out.json" 2>/dev/null
+	BROKEN="$WORK/broken-git"
+	mkdir -p "$BROKEN"
+	cp "$CASES/broken-git/package.json" "$BROKEN/package.json"
+	printf 'gitdir: ./nonexistent-gitdir\n' > "$BROKEN/.git"
+	bash "$RADAR" --json --no-colour "$BROKEN" > "$WORK/out.json" 2>/dev/null
 	assert_has git-artefact 'git refused to read this repository' "a repository git cannot read is reported at MEDIUM"
 else
 	echo "  SKIP  unreadable-repository check (git not installed)"
@@ -647,6 +663,42 @@ for forbidden in 'read -r' 'read ' '\[\[' 'BASH_SOURCE' 'local '; do
 		ok "get.sh avoids '$forbidden'"
 	fi
 done
+
+echo
+echo "== 15b. every fixture exists in a fresh clone"
+# Three times now, the suite in a working copy has been stronger than the suite in a
+# clone. A global ~/.gitignore listing node_modules dropped six fixtures; git cannot
+# track a path named `.git` and refuses in silence, which hid the broken-git fixture;
+# and git stores no mtime, which is why section 5e sets its own date. The first two
+# are invisible until someone runs the suite somewhere else — which, before 1.9.0,
+# nothing did.
+if command -v git >/dev/null 2>&1 && git -C "$ROOT" rev-parse --git-dir >/dev/null 2>&1; then
+	find "$CASES" -type f | sed "s|^$ROOT/||" | sort > "$WORK/fixtures-fs.txt"
+	git -C "$ROOT" ls-files test-cases | sort > "$WORK/fixtures-git.txt"
+	comm -23 "$WORK/fixtures-fs.txt" "$WORK/fixtures-git.txt" > "$WORK/fixtures-untracked.txt"
+	if [ -s "$WORK/fixtures-untracked.txt" ]; then
+		bad "every file under test-cases/ is tracked" \
+			"a clone would not have $(wc -l < "$WORK/fixtures-untracked.txt" | tr -d ' '): $(head -3 "$WORK/fixtures-untracked.txt" | tr '\n' ' ')"
+	else
+		ok "every file under test-cases/ is tracked ($(wc -l < "$WORK/fixtures-git.txt" | tr -d ' ') files)"
+	fi
+	# The fixtures each section names must be present, not merely tracked somewhere.
+	# Derived from what the suite actually opens, so a new fixture that only exists
+	# locally is caught by the section that uses it and by this list.
+	for fixture in clean-project infected-2026-08 infected-legacy folderopen-label \
+		lockfile-variants lockfile-variants/pnpm lockfile-variants/npm-minified-v1 \
+		lockfile-variants/npm-minified-v3 app-bundles/infected app-bundles/clean \
+		app-bundles/dated app-bundles/sdk-noise false-positives npm-cache \
+		broken-git/package.json fake-ps.sh; do
+		if [ -e "$CASES/$fixture" ]; then
+			ok "fixture $fixture is present"
+		else
+			bad "fixture $fixture is present" "missing from this checkout"
+		fi
+	done
+else
+	echo "  SKIP  fixture tracking (not a git checkout, or git not installed)"
+fi
 
 echo
 echo "== 16. the bootstrap installs and runs a release"

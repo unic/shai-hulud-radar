@@ -185,7 +185,17 @@ Assert-Has $r 'malicious-file' 'worm indicators present in the file' 'setup.mjs 
 
 Write-Output ''
 Write-Output '== 5e. application bundle dating and family boundaries'
-$r = Invoke-Scan (Join-Path $Cases 'app-bundles/dated')
+# The bundle must predate the campaign, and the date has to be set here rather than
+# carried by the fixture: git stores no mtime, so a fresh clone stamps checkout time on
+# every file and the bundle reads as built today. The fixture was backdated by hand in
+# one working copy, which passed there and failed the first time CI ran.
+$datedCopy = Join-Path ([System.IO.Path]::GetTempPath()) ('dated-' + [System.Guid]::NewGuid().ToString('N'))
+Copy-Item -Recurse (Join-Path $Cases 'app-bundles/dated') $datedCopy
+$backdate = [DateTime]::Parse('2025-10-06T00:00:00Z').ToUniversalTime()
+Get-ChildItem -LiteralPath $datedCopy -Recurse -File | ForEach-Object {
+	$_.LastWriteTimeUtc = $backdate
+}
+$r = Invoke-Scan $datedCopy
 Assert-Has $r 'app-bundle' 'before the campaign began' 'a bundle predating the campaign is reported at INFO, not MEDIUM'
 Assert-Count $r 'medium' 0 'a pre-campaign bundle raises no medium finding'
 $bad = $r.findings | Where-Object { $_.check -eq 'app-bundle' -and $_.detail -match 'node_modules/cacheable(?![-\w])' }
@@ -263,10 +273,20 @@ Write-Output ''
 Write-Output '== 8b. an unreadable repository is reported, not treated as clean'
 # A .git that git refuses. Without a probe the branch and commit loops yield
 # nothing and the check still counts as run, so the repository reads as clean.
+#
+# The broken .git is written here, not committed: git cannot track a path named `.git`
+# and refuses without saying so, so test-cases/broken-git/.git existed in exactly one
+# working copy and in no clone. This assertion passed locally and failed the first time
+# CI ran it, for the whole time it existed.
 if (Get-Command git -ErrorAction SilentlyContinue) {
-	$out = & pwsh -NoProfile -File $Radar -Json (Join-Path $Cases 'broken-git') 2>$null
+	$brokenGit = Join-Path ([System.IO.Path]::GetTempPath()) ('broken-git-' + [System.Guid]::NewGuid().ToString('N'))
+	$null = New-Item -ItemType Directory -Path $brokenGit -Force
+	Copy-Item (Join-Path $Cases 'broken-git/package.json') (Join-Path $brokenGit 'package.json')
+	Set-Content -LiteralPath (Join-Path $brokenGit '.git') -Value 'gitdir: ./nonexistent-gitdir'
+	$out = & pwsh -NoProfile -File $Radar -Json $brokenGit 2>$null
 	try { $r = ($out -join "`n") | ConvertFrom-Json } catch { $r = $null }
 	Assert-Has $r 'git-artefact' 'git refused to read this repository' 'a repository git cannot read is reported at MEDIUM'
+	Remove-Item -Recurse -Force $brokenGit -ErrorAction SilentlyContinue
 } else {
 	Write-Output '  SKIP  unreadable-repository check (git not installed)'
 }
@@ -644,6 +664,41 @@ if ($getAst -and $getAst.ParamBlock) {
 	Bad 'get.ps1 forwards arguments through $args' 'it declares a top-level param() block, which binds pass-through arguments instead of forwarding them'
 } else {
 	Ok 'get.ps1 forwards arguments through $args'
+}
+
+Write-Output ''
+Write-Output '== 16b. every fixture exists in a fresh clone'
+# Three times now, the suite in a working copy has been stronger than the suite in a
+# clone. A global ~/.gitignore listing node_modules dropped six fixtures; git cannot
+# track a path named `.git` and refuses in silence, which hid the broken-git fixture;
+# and git stores no mtime, which is why section 5e sets its own date. The first two are
+# invisible until someone runs the suite somewhere else - which, before 1.9.0, nothing
+# did.
+if ((Get-Command git -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath (Join-Path $Root '.git'))) {
+	Push-Location $Root
+	$trackedFixtures = @(& git ls-files test-cases)
+	Pop-Location
+	$onDisk = @(Get-ChildItem -LiteralPath $Cases -Recurse -File -Force |
+		ForEach-Object { $_.FullName.Substring($Root.Length + 1).Replace('\\', '/') })
+	$untracked = @($onDisk | Where-Object { $trackedFixtures -notcontains $_ })
+	if ($untracked.Count -gt 0) {
+		Bad 'every file under test-cases/ is tracked' "a clone would not have $($untracked.Count): $(($untracked | Select-Object -First 3) -join ' ')"
+	} else {
+		Ok "every file under test-cases/ is tracked ($($trackedFixtures.Count) files)"
+	}
+	foreach ($fixture in @('clean-project', 'infected-2026-08', 'infected-legacy', 'folderopen-label',
+			'lockfile-variants', 'lockfile-variants/pnpm', 'lockfile-variants/npm-minified-v1',
+			'lockfile-variants/npm-minified-v3', 'app-bundles/infected', 'app-bundles/clean',
+			'app-bundles/dated', 'app-bundles/sdk-noise', 'false-positives', 'npm-cache',
+			'broken-git/package.json', 'fake-ps.sh')) {
+		if (Test-Path -LiteralPath (Join-Path $Cases $fixture)) {
+			Ok "fixture $fixture is present"
+		} else {
+			Bad "fixture $fixture is present" 'missing from this checkout'
+		}
+	}
+} else {
+	Write-Output '  SKIP  fixture tracking (not a git checkout, or git not installed)'
 }
 
 Write-Output ''

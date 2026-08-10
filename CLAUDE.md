@@ -163,12 +163,25 @@ the last two fields.
   nested inside a worktree still reports, and
   `test-cases/infected-2026-08/.claude/worktrees/…/.cursor/rules/` holds that
   boundary.
-- **A global gitignore silently drops fixtures.** `node_modules` appears in
-  nearly every developer's `~/.gitignore`, and six `test-cases/` fixtures were
-  never committed because of it — a fresh clone ran a weaker suite than the
-  working copy for months. `.gitignore` now re-includes
-  `test-cases/**/node_modules/**`. After adding a fixture, check
-  `git status --short` lists it.
+- **A fixture that only exists in your working copy makes the suite lie.** Three
+  separate mechanisms, all found the hard way, all invisible until someone ran the
+  suite somewhere else:
+  1. **A global gitignore.** `node_modules` appears in nearly every developer's
+     `~/.gitignore`, and six `test-cases/` fixtures were never committed because of
+     it. `.gitignore` now re-includes `test-cases/**/node_modules/**`.
+  2. **git cannot track a path named `.git`,** and refuses without an error.
+     `test-cases/broken-git/.git` therefore existed in one working copy and in no
+     clone, so section 8b passed locally and failed the first time CI ran — for the
+     whole time the assertion existed. The test now writes that file into `$WORK`.
+  3. **git stores no mtime.** A checkout stamps every file with the checkout time, so
+     the "backdated" bundle in `app-bundles/dated` read as built today and section 5e
+     failed the same way. The test now copies the fixture and sets the date itself.
+     Anything date-dependent must set the date in the test.
+
+  Section 15b of `run-tests.sh` and 16b of `run-tests.ps1` now assert that every file
+  under `test-cases/` is tracked and that each named fixture exists, which is the only
+  cheap way to catch classes 1 and 2. After adding a fixture, check `git status
+  --short` lists it.
 - **Never report the act of scanning.** `ps ax | grep 'math_init|Math_Symbol'`
   matched a `ugrep` searching for those names and produced a CRITICAL on a clean
   machine. The check now requires an interpreter executing the file and excludes

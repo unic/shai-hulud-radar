@@ -797,13 +797,12 @@ Verified on:
 
 | Platform | Suite | Result |
 | --- | --- | --- |
-| bash 5.2 on Alpine, BusyBox userland, with `git` and `curl` added | `run-tests.sh` | 124/124 |
-| bash 5.2 on Alpine, as the image ships | `run-tests.sh` | 123/123 — no `git`, so that assertion skips |
+| bash 5.2 on Alpine, BusyBox userland, with `git` and `curl` added | `run-tests.sh` | 141/141 |
+| bash 5.2 on Alpine, as the image ships | `run-tests.sh` | 123/123 — no `git`, so the git and fixture-tracking assertions skip |
 | bash 3.2, the macOS system version | `run-tests.sh` | 123/123 |
-| macOS natively, system bash 3.2 with `git`, `curl` and `ps` present | `run-tests.sh` | 124/124 — nothing skips |
 | bash 5.x on Debian 12 slim, GNU coreutils | `run-tests.sh` | 114/114 — no `git`, `curl` or `ps`, so those assertions skip |
 | bash 5.2 with `--network none` | `run-tests.sh` | 116/116 — the network assertions skip or assert the offline path |
-| PowerShell 7.4 on Ubuntu 22.04 arm64 | `run-tests.ps1` | 120/120, including engine parity |
+| PowerShell 7.4 on Ubuntu 22.04 arm64 | `run-tests.ps1` | 137/137, including engine parity |
 
 Windows PowerShell 5.1 is a supported target but is not in that list, because no
 image ships it. Both suites assert the one property that version needs and the
