@@ -295,6 +295,19 @@ jobs:
             *"$EXPECTED"*) echo 'version matches' ;;
             *) echo "::error::image reports '$got', expected $EXPECTED"; exit 1 ;;
           esac
+          # The image must carry the seed list and nothing else. The first image
+          # pushed by hand shipped the pusher's own packages-merged.txt, because
+          # `COPY iocs` takes whatever is in the build context and there was no
+          # .dockerignore — which baked in a .meta claiming a refresh the user never
+          # performed. A runner's fresh clone cannot reproduce that, so assert on the
+          # result rather than trusting the context to stay clean.
+          mkdir -p empty-scan
+          list="$(docker run --rm -v "$PWD/empty-scan:/scan:ro" "$IMAGE_REF" --quiet --no-colour /scan | grep '^packages:')"
+          echo "$list"
+          case "$list" in
+            *'seed only'*) echo 'the image ships the seed list, with no local state baked in' ;;
+            *) echo "::error::the image carries a merged package list: $list — check .dockerignore"; exit 1 ;;
+          esac
 
       - name: Verify the one-liner resolves this release
         if: steps.gate.outputs.release == 'true'

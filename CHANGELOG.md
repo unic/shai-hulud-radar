@@ -60,6 +60,20 @@ a copy that has fallen behind says so.
   `--update` and `--verify` do; and a `--fail-on` gate whose engine changes
   mid-pipeline is not a gate. Reporting the age costs nothing and asks the human.
 
+### Fixed
+
+- **The image no longer ships the builder's own compromised-package list.**
+  `deploy/Dockerfile` does `COPY iocs`, and there was no `.dockerignore`, so an image
+  built on a workstation baked in that developer's `packages-merged.txt` and a
+  `.meta` recording a refresh the person who pulled the image never performed. That
+  is the failure `.gitignore` already prevents for clones, and worse in an image,
+  because the puller cannot be told to run `--update` retroactively. Found by running
+  the first manually pushed image and reading its own summary line: `5647 entries
+  from packages-merged.txt, fetched 3d ago`, where a runner's fresh clone would have
+  produced `42 entries from packages.txt (seed only)`. The release workflow now scans
+  an empty directory with the published image and fails unless the summary says
+  `seed only`, because a fresh clone cannot reproduce the fault and so cannot catch it.
+
 ### Changed
 
 - **`release-image.yml` is now `release.yml`, and a merge to `main` cuts the

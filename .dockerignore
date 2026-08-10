@@ -1,0 +1,25 @@
+# Keep local state out of the image.
+#
+# deploy/Dockerfile does `COPY iocs`, and iocs/packages-merged.txt plus its .meta are
+# git-ignored local state written by --update. Without this file, an image built on a
+# workstation bakes in that developer's merged list and a .meta claiming a fetch time
+# they performed, not the user did — the same failure .gitignore prevents for clones,
+# except an image cannot be told to run --update by the person who pulled it. It also
+# made the first manually pushed image differ from anything CI would produce, because
+# a runner's fresh clone has no merged list at all.
+#
+# The image is meant to ship the seed list and say so. deploy/k8s-cronjob.yaml runs
+# --update in an init container for exactly that reason.
+iocs/packages-merged.txt
+iocs/packages-merged.meta
+
+# Not needed in the image, and the fixtures are named after the payload, so keeping
+# them out of the build context avoids handing the daemon a tree full of artefact
+# names as well as making the context small.
+.git
+.github
+tests
+test-cases
+*.sarif
+radar-report.*
+report.txt
