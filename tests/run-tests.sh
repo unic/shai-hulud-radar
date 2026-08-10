@@ -672,9 +672,20 @@ echo "== 15b. every fixture exists in a fresh clone"
 # and git stores no mtime, which is why section 5e sets its own date. The first two
 # are invisible until someone runs the suite somewhere else — which, before 1.9.0,
 # nothing did.
-if command -v git >/dev/null 2>&1 && git -C "$ROOT" rev-parse --git-dir >/dev/null 2>&1; then
+#
+# safe.directory is passed because this assertion has to work exactly where it matters
+# most: in CI, where the job runs as root over a checkout owned by another uid, git
+# refuses with "detected dubious ownership" and the section would skip itself — leaving
+# the check that catches untracked fixtures switched off in the only environment that
+# ever has a fresh clone. Reading the index of a repository the suite already lives in
+# carries no risk the rest of the suite does not.
+#
+# A function, not a variable: unquoted `$GIT_SAFE` would let the shell glob the `*` in
+# safe.directory=* against the working directory.
+git_safe() { git -c 'safe.directory=*' "$@"; }
+if command -v git >/dev/null 2>&1 && git_safe -C "$ROOT" rev-parse --git-dir >/dev/null 2>&1; then
 	find "$CASES" -type f | sed "s|^$ROOT/||" | sort > "$WORK/fixtures-fs.txt"
-	git -C "$ROOT" ls-files test-cases | sort > "$WORK/fixtures-git.txt"
+	git_safe -C "$ROOT" ls-files test-cases | sort > "$WORK/fixtures-git.txt"
 	comm -23 "$WORK/fixtures-fs.txt" "$WORK/fixtures-git.txt" > "$WORK/fixtures-untracked.txt"
 	if [ -s "$WORK/fixtures-untracked.txt" ]; then
 		bad "every file under test-cases/ is tracked" \

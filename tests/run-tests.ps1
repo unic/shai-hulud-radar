@@ -674,9 +674,15 @@ Write-Output '== 16b. every fixture exists in a fresh clone'
 # and git stores no mtime, which is why section 5e sets its own date. The first two are
 # invisible until someone runs the suite somewhere else - which, before 1.9.0, nothing
 # did.
+#
+# safe.directory is passed because this assertion has to work exactly where it matters
+# most: in CI, where the job runs as root over a checkout owned by another uid, git
+# refuses with "detected dubious ownership" and the section would skip itself - leaving
+# the check that catches untracked fixtures switched off in the only environment that
+# ever has a fresh clone.
 if ((Get-Command git -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath (Join-Path $Root '.git'))) {
 	Push-Location $Root
-	$trackedFixtures = @(& git ls-files test-cases)
+	$trackedFixtures = @(& git -c 'safe.directory=*' ls-files test-cases)
 	Pop-Location
 	$onDisk = @(Get-ChildItem -LiteralPath $Cases -Recurse -File -Force |
 		ForEach-Object { $_.FullName.Substring($Root.Length + 1).Replace('\\', '/') })
