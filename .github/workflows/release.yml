@@ -27,6 +27,14 @@ on:
   push:
     branches:
       - main
+  # Pull requests run the validations and the shell suite, and nothing else. Without
+  # this, a branch gets no CI at all and the merge to main is the first time anything
+  # is checked — which is how three untagged releases happened in a row. The release
+  # path is gated on the event and the ref, not only on whether a release exists, so a
+  # pull request can never tag or publish.
+  pull_request:
+    branches:
+      - main
   # Re-run the release path by hand. There is no tag input: VERSION in radar.sh is
   # the single source of truth, and a dispatch that could disagree with it is how a
   # placeholder tag reaches a registry.
@@ -113,10 +121,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          # Never release from anything but main. A pull request reaches this step with
+          # no release for its version, and without this guard it would tag and publish
+          # from a branch.
+          if [ "${GITHUB_EVENT_NAME:-}" = 'pull_request' ] || \
+             { [ "${GITHUB_EVENT_NAME:-}" = 'push' ] && [ "${GITHUB_REF:-}" != 'refs/heads/main' ]; }; then
+            echo "release=false" >> "$GITHUB_OUTPUT"
+            echo "not a release run (event=${GITHUB_EVENT_NAME:-?}, ref=${GITHUB_REF:-?}) — the validations and the shell suite above are the whole job."
           # Gate on the Release, not on the tag. A tag that exists without a Release
           # is a half-finished run, and the next push should finish it rather than
           # skip it for ever.
-          if gh release view "$TAG" >/dev/null 2>&1; then
+          elif gh release view "$TAG" >/dev/null 2>&1; then
             echo "release=false" >> "$GITHUB_OUTPUT"
             echo "$TAG is already released — nothing to do beyond the suite above."
           else
