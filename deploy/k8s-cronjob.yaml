@@ -23,11 +23,12 @@
 #    the engine that produced it. Bump these two lines when you publish a version;
 #    the workflow refuses to publish unless both engines agree on the version.
 #
-# 3. The image is private, and cannot currently be made public. A GHCR package's
-#    visibility is separate from the repository's, and in the unic organisation that
-#    setting is disabled ("Setting is disabled by organization administrators"), so
-#    an anonymous pull returns 403 even though the repository is public. The pull
-#    secret below is mandatory rather than conditional, and the pod spec must name it:
+# 3. The image is private and cannot be made public. A GHCR package's visibility is
+#    separate from the repository's, and in the unic organisation it is fixed at the
+#    organisation level - the control reads "Setting is disabled by organization
+#    administrators" for a repository admin and for the package owner alike. So an
+#    anonymous pull returns 403 even though the repository is public. The pull secret
+#    below is required rather than conditional, and the pod spec must name it:
 #
 #      kubectl -n security create secret docker-registry ghcr \
 #        --docker-server=ghcr.io --docker-username=USER --docker-password=PAT
@@ -56,7 +57,8 @@ spec:
         spec:
           restartPolicy: Never
           automountServiceAccountToken: false
-          # Required while the repository, and therefore the image, is private.
+          # Required: the image is private by organisation policy, whatever the
+          # repository's visibility. See note 3 above.
           # imagePullSecrets:
           #   - name: ghcr
           # Refresh the compromised package list before each scan. The campaign
@@ -65,7 +67,7 @@ spec:
           # own staleness, but the list is only as fresh as the image.
           initContainers:
             - name: refresh-iocs
-              image: ghcr.io/unic/shai-hulud-radar:1.8.2
+              image: ghcr.io/unic/shai-hulud-radar:1.9.0
               command: ["/opt/radar/radar.sh", "--update"]
               securityContext:
                 allowPrivilegeEscalation: false
@@ -84,7 +86,7 @@ spec:
               type: RuntimeDefault
           containers:
             - name: radar
-              image: ghcr.io/unic/shai-hulud-radar:1.8.2
+              image: ghcr.io/unic/shai-hulud-radar:1.9.0
               imagePullPolicy: IfNotPresent
               args: ["--json", "--no-git", "--fail-on", "HIGH", "/scan"]
               securityContext:
