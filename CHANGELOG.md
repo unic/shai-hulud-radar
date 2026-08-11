@@ -64,8 +64,13 @@ a copy that has fallen behind says so.
 
 - **A failed image push could never be retried.** The first release run published the
   tag, the archives and their checksums, then failed to push the image with `403
-  Forbidden` — the GHCR package had been created by a user push, so it was not linked
-  to the repository and the workflow's `GITHUB_TOKEN` had no write access to it. The
+  Forbidden`. The GHCR package had been created by a user push rather than by a
+  workflow, and although it *was* linked to this repository — the
+  `org.opencontainers.image.source` label does that on its own — linkage is not
+  permission. Granting the repository's workflows write access is the package's own
+  **Inherit access from source repository** setting, and until that is enabled the
+  linked repository cannot even be added under Manage Actions access, because a
+  repository already attached to a package is excluded from that list. The
   gate then made that permanent: it asked one question, "does the release exist", so
   every later run skipped the image steps and 1.9.0 could never acquire an image. Two
   artefacts now get two questions, `gh release view` and `docker manifest inspect`, so
