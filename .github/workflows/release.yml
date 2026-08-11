@@ -131,13 +131,19 @@ jobs:
         id: mode
         run: |
           set -euo pipefail
-          # Never publish from anything but main. A pull request reaches the gate below
-          # with neither artefact present, and without this it would tag and push from a
-          # branch. Separate from the gate because the registry login sits between the
-          # two: a fork's pull request has no packages token, and logging in there would
-          # fail a run whose whole job is the two suites.
+          # Never publish from anything but main, whatever started the run. The ref is
+          # the test, not the event: an earlier version only checked the branch for
+          # `push`, so a workflow_dispatch from a feature branch would have tagged and
+          # pushed an image built from that branch — a version tag whose contents came
+          # from somewhere other than main is the same traceability failure as a moving
+          # tag. A pull request is named as well, for a reader rather than for the
+          # machine: its ref is refs/pull/N/merge, so the ref test already covers it.
+          #
+          # Separate from the gate because the registry login sits between the two: a
+          # fork's pull request has no packages token, and logging in there would fail a
+          # run whose whole job is the two suites.
           if [ "${GITHUB_EVENT_NAME:-}" = 'pull_request' ] || \
-             { [ "${GITHUB_EVENT_NAME:-}" = 'push' ] && [ "${GITHUB_REF:-}" != 'refs/heads/main' ]; }; then
+             [ "${GITHUB_REF:-}" != 'refs/heads/main' ]; then
             echo "publish=false" >> "$GITHUB_OUTPUT"
             echo "not a publishing run (event=${GITHUB_EVENT_NAME:-?}, ref=${GITHUB_REF:-?}) — the validations and both suites above are the whole job."
           else

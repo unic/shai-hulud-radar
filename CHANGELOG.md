@@ -72,6 +72,13 @@ a copy that has fallen behind says so.
   either can be published on its own and a failure in one is recoverable by the next
   run. A publish step that cannot be retried is not a publish step.
 
+  Publishing is also decided by the ref rather than by the event. An earlier version
+  of this checked the branch only for a `push`, so a `workflow_dispatch` from a feature
+  branch would have tagged and pushed an image built from that branch — a version tag
+  whose contents came from somewhere other than `main` is the same traceability failure
+  as a moving tag. Found while working out how to test the registry permission without
+  merging, which is a poor reason to have looked and a good reason to check.
+
   The registry login runs *before* that question, which matters more than it looks:
   this organisation keeps GHCR packages private, so an unauthenticated
   `docker manifest inspect` answers `unauthorized`, and an exit code cannot tell that
