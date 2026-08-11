@@ -606,6 +606,14 @@ assert_count high 0 "nothing is reported at HIGH: no lockfile resolved anything 
 assert_count medium 2 "the two exact pins are the only MEDIUM findings"
 assert_lacks compromised-version 'left-pad' "a pin that is not on the compromised list stays quiet"
 
+# The exact-version classifier, asserted through behaviour rather than by calling it:
+# an exact pin skips the family check, a range does not. Both of these are in an
+# affected scope, so the family finding is present for exactly one of them.
+assert_lacks affected-family '@keyv/exact-prerelease' \
+	"1.2.3-beta.1+build is an exact version, so the family check is skipped"
+assert_has affected-family '@keyv/four-parts is declared as' \
+	"1.2.3.4 is not a version, so it is treated as a range and the family check runs"
+
 # Minified, to prove the walk is structural. A line scan puts the manifest's own
 # version and a dependency range on the same line and mis-associates them.
 rc="$(scan "$CASES/declared-only/minified" --no-git)"
@@ -620,6 +628,21 @@ assert_has compromised-version 'keyv@6.0.0 is a known compromised release — re
 	"with a lockfile present the finding stays at HIGH"
 assert_lacks compromised-version 'pinned exactly in this manifest' \
 	"a manifest beside a lockfile is not graded a second time"
+
+# The assertion above passed for the wrong reason: the lockfile resolved keyv, so the
+# already-resolved guard suppressed the manifest even while the lockfile *presence*
+# test was broken. `ls -d a b c` exits non-zero when any operand is missing, and a
+# project has exactly one lockfile, so every project with one was read as having none.
+# Here the lockfile resolves nothing the manifest declares, which is the only shape
+# that separates the two guards — and the shape the two engines disagreed on.
+rc="$(scan "$CASES/declared-only/stale-lockfile" --no-git)"
+assert_lacks compromised-version 'pinned exactly in this manifest' \
+	"a lockfile that resolves nothing still counts as authoritative"
+assert_count medium 0 "a stale lockfile does not turn a pin into a MEDIUM"
+# 1.2.3.4 is not a version, and is declared in the same fixture. Classifying it as an
+# exact pin would also skip the family check, so an invalid spec would be dropped in
+# silence rather than examined.
+assert_lacks compromised-version 'quad' "a four-component version is not treated as an exact pin"
 
 echo
 echo "== 14. engine age"
@@ -755,7 +778,8 @@ if command -v git >/dev/null 2>&1 && git_safe -C "$ROOT" rev-parse --git-dir >/d
 		lockfile-variants lockfile-variants/pnpm lockfile-variants/npm-minified-v1 \
 		lockfile-variants/npm-minified-v3 app-bundles/infected app-bundles/clean \
 		app-bundles/dated app-bundles/sdk-noise false-positives npm-cache \
-		broken-git/package.json fake-ps.sh declared-only/pretty declared-only/minified; do
+		broken-git/package.json fake-ps.sh declared-only/pretty declared-only/minified \
+		declared-only/stale-lockfile; do
 		if [ -e "$CASES/$fixture" ]; then
 			ok "fixture $fixture is present"
 		else

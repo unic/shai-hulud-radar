@@ -5,7 +5,9 @@
   "dependencies": {
     "keyv": "6.0.0",
     "@onereach/sdk": "^2.0.0",
-    "left-pad": "1.3.0"
+    "left-pad": "1.3.0",
+    "@keyv/exact-prerelease": "1.2.3-beta.1+build",
+    "@keyv/four-parts": "1.2.3.4"
   },
   "devDependencies": {
     "flat-cache": "6.1.24"

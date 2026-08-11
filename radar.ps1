@@ -1016,9 +1016,15 @@ function Get-DeclaredDependencies {
 # everything else only against a registry: ^6.0.0, ~6.0, >=6, 6.x, 6.2, *, latest,
 # workspace:*, npm:x@6.0.0 and a git URL all fail here, and correctly so.
 # 1.2.3-beta.1+build passes.
+#
+# The prerelease and build parts need their own leading - or +, or the pattern accepts
+# 1.2.3.4 as a version. That is not a version at all, and treating it as an exact pin
+# skips the family check that would otherwise look at it. They are two separate optional
+# groups, because one combined group rejects 1.2.3-beta.1+build, which is a single
+# version and has to pass.
 function Test-ExactVersion {
 	param([string]$Range)
-	return ($Range -match '^[0-9]+\.[0-9]+\.[0-9]+[0-9A-Za-z.+-]*$')
+	return ($Range -match '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$')
 }
 
 function Get-TopLevelNameVersion {

@@ -801,12 +801,12 @@ Verified on:
 
 | Platform | Suite | Result |
 | --- | --- | --- |
-| bash 5.2 on Alpine, BusyBox userland, with `git` and `curl` added | `run-tests.sh` | 155/155 |
-| bash 5.2 on Alpine, as the image ships | `run-tests.sh` | 135/135 — no `git`, so the git and fixture-tracking assertions skip |
-| bash 3.2, the macOS system version | `run-tests.sh` | 135/135 |
-| bash 5.x on Debian 12 slim, GNU coreutils | `run-tests.sh` | 126/126 — no `git`, `curl` or `ps`, so those assertions skip |
-| bash 5.2 with `--network none` | `run-tests.sh` | 128/128 — the network assertions skip or assert the offline path |
-| PowerShell 7.4 on Ubuntu 22.04 arm64 | `run-tests.ps1` | 150/150, including engine parity |
+| bash 5.2 on Alpine, BusyBox userland, with `git` and `curl` added | `run-tests.sh` | 161/161 |
+| bash 5.2 on Alpine, as the image ships | `run-tests.sh` | 140/140 — no `git`, so the git and fixture-tracking assertions skip |
+| bash 3.2, the macOS system version | `run-tests.sh` | 140/140 |
+| bash 5.x on Debian 12 slim, GNU coreutils | `run-tests.sh` | 131/131 — no `git`, `curl` or `ps`, so those assertions skip |
+| bash 5.2 with `--network none` | `run-tests.sh` | 133/133 — the network assertions skip or assert the offline path |
+| PowerShell 7.4 on Ubuntu 22.04 arm64 | `run-tests.ps1` | 156/156, including engine parity |
 
 Windows PowerShell 5.1 is a supported target but is not in that list, because no
 image ships it. Both suites assert the one property that version needs and the

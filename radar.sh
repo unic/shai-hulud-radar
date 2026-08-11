@@ -1327,7 +1327,7 @@ check_strings() {
 # ---------------------------------------------------------------------------
 
 collect_installed() {
-	local prov="$WORK/installed_prov.tsv" out="$WORK/installed.txt" f dir
+	local prov="$WORK/installed_prov.tsv" out="$WORK/installed.txt" f dir sib authoritative
 	: > "$prov"
 	: > "$WORK/declared.tsv"
 
@@ -1344,11 +1344,24 @@ collect_installed() {
 				# there; a manifest only says what an install would fetch, so reading
 				# it where better evidence exists would report the same package twice
 				# at two severities.
+				#
+				# Tested one at a time, not as `ls -d a b c`: ls exits non-zero when
+				# *any* operand is missing, and a project has exactly one lockfile, so
+				# that test reported "nothing authoritative here" for every project
+				# that had one. The declared-dependency grading then ran anyway and
+				# emitted a finding whose own text said "there is no lockfile or
+				# node_modules here" — false, in a security tool's own explanation.
+				# radar.ps1 looped per sibling and was right, so the two engines
+				# disagreed on any project whose lockfile did not happen to mention
+				# the pinned package, which is the one case the suite did not cover.
 				dir="${f%/package.json}"
-				if ! ls -d "$dir/package-lock.json" "$dir/npm-shrinkwrap.json" \
-					"$dir/pnpm-lock.yaml" "$dir/yarn.lock" "$dir/bun.lock" \
-					"$dir/bun.lockb" "$dir/node_modules" >/dev/null 2>&1
-				then
+				authoritative=0
+				for sib in package-lock.json npm-shrinkwrap.json pnpm-lock.yaml \
+					yarn.lock bun.lock bun.lockb node_modules
+				do
+					if [ -e "$dir/$sib" ]; then authoritative=1; break; fi
+				done
+				if [ "$authoritative" = 0 ]; then
 					awk "$AWK_PKGDEPS" "$f" 2>/dev/null | sed "s|\$|\t$f|" >> "$WORK/declared.tsv"
 				fi ;;
 			package-lock.json|npm-shrinkwrap.json)
@@ -1370,13 +1383,16 @@ collect_installed() {
 # than a range. npm treats everything else as resolvable only against a registry:
 # `^6.0.0`, `~6.0`, `>=6`, `6.x`, `6.2`, `*`, `latest`, `workspace:*`, `npm:x@6.0.0`
 # and a git URL all fail here, and correctly so. `1.2.3-beta.1+build` passes.
+#
+# An ERE rather than shell globs. Globs cannot say "exactly three numeric
+# components": `[0-9]*.[0-9]*.[0-9]*` accepts `1.2.3.4`, which is not a version at
+# all, and treating it as an exact pin skips the family check that would otherwise
+# look at it. Costs one awk per declared dependency, and only manifests with no
+# lockfile beside them get here.
 is_exact_version() {
-	case "$1" in
-		[0-9]*.[0-9]*.[0-9]*)
-			case "$1" in *[!0-9A-Za-z.+-]*) return 1 ;; esac
-			return 0 ;;
-	esac
-	return 1
+	# Prerelease and build metadata are separate optional groups. One combined group
+	# rejects `1.2.3-beta.1+build`, which is a single version and has to pass.
+	printf '%s\n' "$1" | awk '/^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$/ { found = 1 } END { exit !found }'
 }
 
 # provenance_of NAME:VERSION -> comma-separated list of files, capped

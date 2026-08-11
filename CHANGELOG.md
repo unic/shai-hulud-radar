@@ -40,6 +40,29 @@ what was on disk, and a manifest with neither contributed nothing but its own na
   Asserted in both suites, including that shape and that a lockfile suppresses the
   second grade.
 
+- **The engines disagreed on a lockfile they both had.** `radar.sh` tested for the
+  sibling lockfiles with a single `ls -d a b c`, and `ls` exits non-zero when *any*
+  operand is missing — a project has exactly one lockfile, so every project with one
+  read as having none. The declared grading then ran anyway and emitted a finding whose
+  own text said "there is no lockfile or node_modules here", which was false. It only
+  showed where a lockfile failed to resolve the pinned package, because otherwise the
+  already-resolved guard hid it; `radar.ps1` looped per sibling and was right all along,
+  so the parity check could not see the divergence either. Both engines now loop, and a
+  `declared-only/stale-lockfile` fixture separates the two guards.
+
+- **`1.2.3.4` counted as an exact version.** The shell glob could not say "exactly
+  three numeric components", so an invalid spec was treated as a pin — which also
+  skipped the family check that would otherwise have examined it. Both engines now use
+  an anchored pattern with prerelease and build as *separate* optional groups: one
+  combined group rejects `1.2.3-beta.1+build`, which is a single version and has to
+  pass. Asserted through behaviour, since an exact pin skips the family check and a
+  range does not.
+
+- **`Assert-Has` and `Assert-Lacks` treated their substring as a wildcard pattern.**
+  `-like` reads `*`, `?` and `[` as syntax, so a detail string carrying a bracket would
+  have matched, or failed to match, for reasons no test stated. Both escape now, which
+  keeps `-like`'s case-insensitivity so no existing assertion changes meaning.
+
 - **`assert_lacks` / `Assert-Lacks` in the suites.** "This check must not report *this*"
   had no expression: `assert_absent` asks whether a check fired at all, and using it
   where the check legitimately fires elsewhere in the same report produces a failure

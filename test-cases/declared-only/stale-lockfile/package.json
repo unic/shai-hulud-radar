@@ -1,0 +1,9 @@
+{
+  "name": "stale-lockfile",
+  "version": "1.0.0",
+  "description": "A lockfile is present but does not mention the pinned package. The manifest must not be graded as if no lockfile existed: only one lockfile is ever present, and testing for several at once with `ls -d a b c` reported 'none' for every project that had one.",
+  "dependencies": {
+    "keyv": "6.0.0",
+    "quad": "1.2.3.4"
+  }
+}
