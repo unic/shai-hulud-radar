@@ -357,7 +357,16 @@ jobs:
           set -euo pipefail
           # Publishing without checking is how a placeholder tag survives in a
           # manifest for a week.
-          got="$(docker run --rm --entrypoint /opt/radar/radar.sh "$IMAGE_REF" --version | head -1)"
+          # No `| head -1`. `--version` prints two lines, head closes the pipe after the
+          # first, the writer gets EPIPE, and `set -o pipefail` turns a perfectly good
+          # image into a failed step — which is exactly what happened the first time
+          # this step ran, reporting only "write /dev/stdout: broken pipe". This
+          # repository already documents the same trap for `grep | grep -q`; the line
+          # was inherited from the tag-triggered workflow and had never executed,
+          # because no run ever reached it. The `sed | head -1` pipes above are safe by
+          # accident rather than by design — each emits exactly one line — so they are
+          # left alone and named here instead.
+          got="$(docker run --rm --entrypoint /opt/radar/radar.sh "$IMAGE_REF" --version)"
           echo "image reports: $got"
           case "$got" in
             *"$EXPECTED"*) echo 'version matches' ;;
@@ -393,7 +402,8 @@ jobs:
           # more than one that never runs.
           got=''
           for attempt in 1 2 3; do
-            got="$(sh get.sh --version 2>/dev/null | head -1)"
+            # Same reason as the image check above: no early-closing pipe.
+            got="$(sh get.sh --version 2>/dev/null)"
             echo "attempt $attempt, bootstrap reports: $got"
             case "$got" in *"$VERSION"*) break ;; esac
             sleep 10

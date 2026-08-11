@@ -92,6 +92,16 @@ a copy that has fallen behind says so.
   pinning tags exists to prevent. Deciding whether a run may publish is now its own
   step, so a fork's pull request never attempts a login it has no token for.
 
+- **The image verification failed on a working image.** `docker run … --version | head -1`
+  closes the pipe after the first of two lines, the writer gets EPIPE, and
+  `set -o pipefail` reports that as a failed step — `write /dev/stdout: broken pipe`
+  and nothing else. This repository already documents the trap for `grep | grep -q`;
+  the line was inherited from the tag-triggered workflow and had never executed,
+  because no Actions run ever reached it. Both occurrences now capture the whole
+  output. The `sed | head -1` pipes elsewhere in the workflow are safe by accident
+  rather than by design — each emits exactly one line — so they are named in a comment
+  and left alone.
+
 - **The README overstated where versions come from.** It listed `package.json` among
   the sources of exact `name@version` matches. A `package.json` contributes only its
   own top-level `name` and `version` — useful when scanning a checkout of a
