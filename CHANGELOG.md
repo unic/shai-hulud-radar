@@ -62,6 +62,19 @@ a copy that has fallen behind says so.
 
 ### Fixed
 
+- **`tests/Dockerfile.pwsh` hardcoded `arm64`.** `ARG TARGETARCH=arm64` is only a
+  default when the builder does not inject the value, and on the CI runner it won —
+  so the first amd64 build of the PowerShell test image fetched an arm64 tarball and
+  `pwsh` exited 126, "cannot execute binary file". It had passed for months on an
+  arm64 laptop, and the first release run in the repository's history is what found
+  it. The architecture now comes from `uname -m`, which cannot disagree with the
+  container it runs in. Verified on both: 137/137 on arm64 and on emulated amd64.
+
+  The PowerShell suite also moved out of the release path and now runs on every push
+  and pull request. It builds its own image, which is why it was gated in the first
+  place, but roughly ninety seconds a run is a fair price for finding this before a
+  merge rather than after one.
+
 - **Two assertions had never actually run anywhere but one laptop.** The first CI run
   in this repository's history failed three assertions, none of them new, all for the
   same reason: the fixture existed only in a working copy.
