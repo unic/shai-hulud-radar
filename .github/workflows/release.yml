@@ -117,11 +117,12 @@ jobs:
       - name: Run the PowerShell suite
         # Also on every run, not only on the release path, even though it builds its
         # own image: Microsoft publishes no linux/arm64 PowerShell image, so
-        # tests/Dockerfile.pwsh builds one from the release tarball, and that
-        # Dockerfile hardcoded arm64. The first amd64 build — the first release run
-        # that reached this step — downloaded an arm64 tarball and pwsh exited 126.
-        # Roughly ninety seconds per run is a fair price for finding that before a
-        # merge rather than after it.
+        # tests/Dockerfile.pwsh builds one from the release tarball. That Dockerfile
+        # used to default TARGETARCH to arm64, and the first amd64 build — the first
+        # release run that ever reached this step — therefore downloaded an arm64
+        # tarball and pwsh exited 126. It reads the architecture from uname now, but
+        # the lesson is about where the step runs: roughly ninety seconds per run is
+        # a fair price for finding a fault like that before a merge, not after one.
         run: |
           docker build -q -f tests/Dockerfile.pwsh -t hulud-radar-pwsh .
           docker run --rm -v "$PWD:/w" -w /w hulud-radar-pwsh
