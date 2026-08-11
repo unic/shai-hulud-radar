@@ -62,6 +62,25 @@ a copy that has fallen behind says so.
 
 ### Fixed
 
+- **A failed image push could never be retried.** The first release run published the
+  tag, the archives and their checksums, then failed to push the image with `403
+  Forbidden` — the GHCR package had been created by a user push, so it was not linked
+  to the repository and the workflow's `GITHUB_TOKEN` had no write access to it. The
+  gate then made that permanent: it asked one question, "does the release exist", so
+  every later run skipped the image steps and 1.9.0 could never acquire an image. Two
+  artefacts now get two questions, `gh release view` and `docker manifest inspect`, so
+  either can be published on its own and a failure in one is recoverable by the next
+  run. A publish step that cannot be retried is not a publish step.
+
+- **The README overstated where versions come from.** It listed `package.json` among
+  the sources of exact `name@version` matches. A `package.json` contributes only its
+  own top-level `name` and `version` — useful when scanning a checkout of a
+  compromised package's source — and never its dependencies' pins, because only a
+  lockfile records what is installed. So a project pinning `"keyv": "6.0.0"` with no
+  lockfile raised nothing while the documentation implied otherwise. Found by scanning
+  exactly that through the published one-liner. The check table now says what each
+  source provides, and Limitations carries the gap.
+
 - **`tests/Dockerfile.pwsh` hardcoded `arm64`.** `ARG TARGETARCH=arm64` is only a
   default when the builder does not inject the value, and on the CI runner it won —
   so the first amd64 build of the PowerShell test image fetched an arm64 tarball and
