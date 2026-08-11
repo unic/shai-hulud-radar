@@ -40,6 +40,15 @@ what was on disk, and a manifest with neither contributed nothing but its own na
   Asserted in both suites, including that shape and that a lockfile suppresses the
   second grade.
 
+- **`assert_lacks` / `Assert-Lacks` in the suites.** "This check must not report *this*"
+  had no expression: `assert_absent` asks whether a check fired at all, and using it
+  where the check legitimately fires elsewhere in the same report produces a failure
+  that reads like a regression.
+
+### Fixed
+
+All three were found reviewing this release's own work, before it shipped.
+
 - **The engines disagreed on a lockfile they both had.** `radar.sh` tested for the
   sibling lockfiles with a single `ls -d a b c`, and `ls` exits non-zero when *any*
   operand is missing — a project has exactly one lockfile, so every project with one
@@ -62,11 +71,6 @@ what was on disk, and a manifest with neither contributed nothing but its own na
   `-like` reads `*`, `?` and `[` as syntax, so a detail string carrying a bracket would
   have matched, or failed to match, for reasons no test stated. Both escape now, which
   keeps `-like`'s case-insensitivity so no existing assertion changes meaning.
-
-- **`assert_lacks` / `Assert-Lacks` in the suites.** "This check must not report *this*"
-  had no expression: `assert_absent` asks whether a check fired at all, and using it
-  where the check legitimately fires elsewhere in the same report produces a failure
-  that reads like a regression.
 
 ## [1.9.0] - 2026-08-10
 
