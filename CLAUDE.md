@@ -111,6 +111,14 @@ the last two fields.
 
 ## Constraints that have already broken this code
 
+**Read this first: the failure modes here are asymmetric.** A false positive wastes
+an afternoon; a false negative is a clean report on a compromised machine. Two
+changes have made this tool *faster* and *quieter* while silently breaking
+detection — an awk error that emptied the bundle prefilter, and a PowerShell null
+that crashed a check for three releases. Both read as improvements in the summary.
+Prefer a noisy check you can tune over a quiet one you cannot audit, and assert on
+stderr.
+
 - **Never verify with stderr piped away.** This is the meta-lesson: two 1.7.0
   regressions reached a user because every check ran as `... 2>/dev/null` or
   `2>&1 | grep something`. Both shouted on stderr. Sections 9c and 9d of
@@ -216,6 +224,29 @@ the last two fields.
   so the hash test injects a fixture's own hash into a temporary IoC set.
 - **The root `.hulud-radar-ignore` stops the tool reporting itself.** Keep it. The
   suites point at individual fixture directories, so they are unaffected.
+- **A content-addressed package store cannot tell you a package's scope.** pnpm, yarn
+  and bun keep only `name-version.tgz`, so `@scope/x` and `x` are indistinguishable
+  there, and the `package-cache` finding says so rather than guessing. Do not "fix"
+  this by stripping the scope from the pattern: that produced a MEDIUM on a clean
+  machine, naming an unrelated package. The npm `index-v5` path has no such limit,
+  because it matches the full registry URL.
+- **Never push to GHCR by hand.** A package created by a user push is owned by that
+  user. It still links to the repository — the `org.opencontainers.image.source`
+  label does that on its own — but linkage is not permission, and the repository
+  cannot be added under the package's Manage Actions access, because a package's own
+  linked repository is excluded from that picker. The workflow's `GITHUB_TOKEN` could
+  then neither read nor write it: the push failed with `403 Forbidden` on a blob
+  `HEAD`, and the release gate's *authenticated* `docker manifest inspect` reported an
+  image that demonstrably existed as missing. Enabling **Inherit access from source
+  repository** did not clear it; deleting the package did, because a workflow-created
+  package belongs to the repository from birth. If the image is missing, fix the
+  workflow and let it publish.
+- **GHCR package visibility is fixed at the organisation level here, and the image is
+  private for good.** The control reads *"Setting is disabled by organization
+  administrators"* for a repository admin and for the package owner alike, so an
+  anonymous pull returns 403 even though the repository is public. The README leads
+  outsiders to a registry-free container line — a public base image plus `get.sh` —
+  and treats `ghcr.io` as the internal route. Do not reopen this as a task.
 - **A tag pushed with `GITHUB_TOKEN` triggers no workflow.** GitHub suppresses that
   to prevent recursion, so a tag-triggered publisher can never fire from a
   tag-creating workflow. That is why `release.yml` triggers on a push to `main` and
