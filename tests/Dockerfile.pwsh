@@ -1,8 +1,9 @@
 # Test harness image for the PowerShell engine.
 #
 # Microsoft publishes no linux/arm64 PowerShell image, so this builds one from
-# the official release tarball. It exists to run tests/run-tests.ps1 on an
-# arm64 host; it is not the image you deploy.
+# the official release tarball. It exists to run tests/run-tests.ps1 wherever the
+# suite runs — an arm64 laptop or an amd64 CI runner — and is not the image you
+# deploy.
 #
 #   docker build -f tests/Dockerfile.pwsh -t hulud-radar-pwsh .
 #   docker run --rm -v "$PWD:/w" -w /w hulud-radar-pwsh pwsh -File tests/run-tests.ps1
@@ -10,17 +11,23 @@
 FROM ubuntu:22.04
 
 ARG PS_VERSION=7.4.6
-ARG TARGETARCH=arm64
 
 RUN apt-get update \
 	&& apt-get install -y --no-install-recommends ca-certificates curl libicu70 git \
 	&& rm -rf /var/lib/apt/lists/*
 
 RUN set -eux; \
-	case "${TARGETARCH}" in \
-		arm64) arch=arm64 ;; \
-		amd64) arch=x64 ;; \
-		*) echo "unsupported arch ${TARGETARCH}" >&2; exit 1 ;; \
+	# Resolve the architecture from the machine running the build, not from
+	# TARGETARCH. That argument is only injected when the builder decides to, and it
+	# carried a hardcoded `arm64` default here — so the first amd64 build, on the CI
+	# runner that finally worked, fetched an arm64 tarball and pwsh exited 126,
+	# "cannot execute binary file", after months of passing on an arm64 laptop.
+	# uname cannot disagree with the container it is running in.
+	machine="$(uname -m)"; \
+	case "$machine" in \
+		aarch64|arm64) arch=arm64 ;; \
+		x86_64|amd64) arch=x64 ;; \
+		*) echo "unsupported architecture $machine" >&2; exit 1 ;; \
 	esac; \
 	curl -fsSL -o /tmp/pwsh.tar.gz \
 		"https://github.com/PowerShell/PowerShell/releases/download/v${PS_VERSION}/powershell-${PS_VERSION}-linux-${arch}.tar.gz"; \

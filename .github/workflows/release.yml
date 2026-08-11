@@ -114,6 +114,19 @@ jobs:
           docker run --rm -v "$PWD:/w" -w /w bash:5.2 sh -c \
             'apk add -q git curl 2>/dev/null; bash tests/run-tests.sh'
 
+      - name: Run the PowerShell suite
+        # Also on every run, not only on the release path, even though it builds its
+        # own image: Microsoft publishes no linux/arm64 PowerShell image, so
+        # tests/Dockerfile.pwsh builds one from the release tarball. That Dockerfile
+        # used to default TARGETARCH to arm64, and the first amd64 build — the first
+        # release run that ever reached this step — therefore downloaded an arm64
+        # tarball and pwsh exited 126. It reads the architecture from uname now, but
+        # the lesson is about where the step runs: roughly ninety seconds per run is
+        # a fair price for finding a fault like that before a merge, not after one.
+        run: |
+          docker build -q -f tests/Dockerfile.pwsh -t hulud-radar-pwsh .
+          docker run --rm -v "$PWD:/w" -w /w hulud-radar-pwsh
+
       - name: Decide whether a release is due
         id: gate
         env:
@@ -159,15 +172,6 @@ jobs:
             exit 1
           fi
           echo "released_epoch is $age_days day(s) old"
-
-      - name: Run the PowerShell suite
-        if: steps.gate.outputs.release == 'true'
-        # Only on the release path: this builds its own image, because Microsoft
-        # publishes no linux/arm64 PowerShell image and the suite needs both
-        # interpreters in one place for the parity checks.
-        run: |
-          docker build -q -f tests/Dockerfile.pwsh -t hulud-radar-pwsh .
-          docker run --rm -v "$PWD:/w" -w /w hulud-radar-pwsh
 
       - name: Tag the release
         if: steps.gate.outputs.release == 'true'
