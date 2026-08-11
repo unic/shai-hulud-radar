@@ -8,8 +8,8 @@
 # trigger another workflow run, so a separate tag-triggered publisher would never
 # fire. Tagging and publishing therefore happen in the same run.
 #
-# It also earns its keep on every other push: the test suite step below is this
-# repository's only CI on main.
+# It also earns its keep on every other run: both suites below execute on every push
+# and every pull request, and they are this repository's only CI.
 #
 # No personal access token is needed: the built-in GITHUB_TOKEN can write packages
 # and push a tag once `permissions` declares it. That is the reason this exists as a
@@ -27,11 +27,11 @@ on:
   push:
     branches:
       - main
-  # Pull requests run the validations and the shell suite, and nothing else. Without
+  # Pull requests run the validations and both suites, and publish nothing. Without
   # this, a branch gets no CI at all and the merge to main is the first time anything
-  # is checked — which is how three untagged releases happened in a row. The release
-  # path is gated on the event and the ref, not only on whether a release exists, so a
-  # pull request can never tag or publish.
+  # is checked — which is how three untagged releases happened in a row, and how an
+  # arm64-only test image reached main. The publishing steps are gated on the event and
+  # the ref, not only on what is missing, so a pull request can never tag or push.
   pull_request:
     branches:
       - main
@@ -127,29 +127,86 @@ jobs:
           docker build -q -f tests/Dockerfile.pwsh -t hulud-radar-pwsh .
           docker run --rm -v "$PWD:/w" -w /w hulud-radar-pwsh
 
-      - name: Decide whether a release is due
+      - name: Decide whether this run may publish
+        id: mode
+        run: |
+          set -euo pipefail
+          # Never publish from anything but main, whatever started the run. The ref is
+          # the test, not the event: an earlier version only checked the branch for
+          # `push`, so a workflow_dispatch from a feature branch would have tagged and
+          # pushed an image built from that branch — a version tag whose contents came
+          # from somewhere other than main is the same traceability failure as a moving
+          # tag. A pull request is named as well, for a reader rather than for the
+          # machine: its ref is refs/pull/N/merge, so the ref test already covers it.
+          #
+          # Separate from the gate because the registry login sits between the two: a
+          # fork's pull request has no packages token, and logging in there would fail a
+          # run whose whole job is the two suites.
+          if [ "${GITHUB_EVENT_NAME:-}" = 'pull_request' ] || \
+             [ "${GITHUB_REF:-}" != 'refs/heads/main' ]; then
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            echo "not a publishing run (event=${GITHUB_EVENT_NAME:-?}, ref=${GITHUB_REF:-?}) — the validations and both suites above are the whole job."
+          else
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Log in to GitHub Container Registry
+        if: steps.mode.outputs.publish == 'true'
+        # Before the gate, not after it. The gate asks the registry whether the image
+        # already exists, and this organisation keeps GHCR packages private, so an
+        # unauthenticated `docker manifest inspect` answers "unauthorized" rather than
+        # "here it is" — indistinguishable from "missing" through an exit code. The gate
+        # would then rebuild and re-push on every single run to main, and one version
+        # tag would end up carrying changing content, which is the traceability failure
+        # that pinning tags exists to prevent.
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Decide what is still missing for this version
         id: gate
+        if: steps.mode.outputs.publish == 'true'
         env:
           TAG: ${{ steps.version.outputs.tag }}
+          VERSION: ${{ steps.version.outputs.version }}
+          IMAGE: ghcr.io/${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          # Never release from anything but main. A pull request reaches this step with
-          # no release for its version, and without this guard it would tag and publish
-          # from a branch.
-          if [ "${GITHUB_EVENT_NAME:-}" = 'pull_request' ] || \
-             { [ "${GITHUB_EVENT_NAME:-}" = 'push' ] && [ "${GITHUB_REF:-}" != 'refs/heads/main' ]; }; then
-            echo "release=false" >> "$GITHUB_OUTPUT"
-            echo "not a release run (event=${GITHUB_EVENT_NAME:-?}, ref=${GITHUB_REF:-?}) — the validations and the shell suite above are the whole job."
-          # Gate on the Release, not on the tag. A tag that exists without a Release
-          # is a half-finished run, and the next push should finish it rather than
-          # skip it for ever.
-          elif gh release view "$TAG" >/dev/null 2>&1; then
-            echo "release=false" >> "$GITHUB_OUTPUT"
-            echo "$TAG is already released — nothing to do beyond the suite above."
+          # Two artefacts, two questions. The first run of this workflow published the
+          # release and then failed to push the image, and because a single gate asked
+          # only "does the release exist", every later run skipped the image steps and
+          # 1.9.0 could never get one. A publish step that cannot be retried is not a
+          # publish step.
+          release=false
+          image=false
+
+          # Gate on the Release, not on the tag. A tag that exists without a Release is
+          # a half-finished run, and the next push should finish it rather than skip it
+          # for ever.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "$TAG is already released."
           else
-            echo "release=true" >> "$GITHUB_OUTPUT"
+            release=true
             echo "$TAG has no release yet — cutting one."
+          fi
+
+          # Authenticated by the step above, so "unauthorized" cannot masquerade as
+          # "missing". Needs no local pull and no buildx, so it costs one request
+          # whether or not anything follows.
+          if docker manifest inspect "$IMAGE:$VERSION" >/dev/null 2>&1; then
+            echo "$IMAGE:$VERSION is already published."
+          else
+            image=true
+            echo "$IMAGE:$VERSION is missing — building it."
+          fi
+
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          if [ "$release" = false ] && [ "$image" = false ]; then
+            echo "Nothing left to publish for $VERSION."
           fi
 
       - name: Require a fresh released_epoch
@@ -258,16 +315,8 @@ jobs:
             dist/shai-hulud-radar-"$VERSION".zip \
             dist/shai-hulud-radar-"$VERSION".zip.sha256
 
-      - name: Log in to GitHub Container Registry
-        if: steps.gate.outputs.release == 'true'
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
       - name: Set up QEMU
-        if: steps.gate.outputs.release == 'true'
+        if: steps.gate.outputs.image == 'true'
         # Required for the arm64 build. Without it, buildx has no emulator for a
         # foreign architecture and the build hangs rather than failing: the first run
         # of this workflow was cancelled at fifteen minutes with no step-level error.
@@ -276,11 +325,11 @@ jobs:
           platforms: arm64
 
       - name: Set up Buildx
-        if: steps.gate.outputs.release == 'true'
+        if: steps.gate.outputs.image == 'true'
         uses: docker/setup-buildx-action@v3
 
       - name: Build and push
-        if: steps.gate.outputs.release == 'true'
+        if: steps.gate.outputs.image == 'true'
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -300,7 +349,7 @@ jobs:
             org.opencontainers.image.licenses=MIT
 
       - name: Verify the published image reports the expected version
-        if: steps.gate.outputs.release == 'true'
+        if: steps.gate.outputs.image == 'true'
         env:
           IMAGE_REF: ghcr.io/${{ github.repository }}:${{ steps.version.outputs.version }}
           EXPECTED: ${{ steps.version.outputs.version }}
@@ -355,7 +404,7 @@ jobs:
           esac
 
       - name: Summarise
-        if: steps.gate.outputs.release == 'true'
+        if: steps.gate.outputs.release == 'true' || steps.gate.outputs.image == 'true'
         env:
           TAG: ${{ steps.version.outputs.tag }}
           VERSION: ${{ steps.version.outputs.version }}

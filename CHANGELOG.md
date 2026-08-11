@@ -62,6 +62,45 @@ a copy that has fallen behind says so.
 
 ### Fixed
 
+- **A failed image push could never be retried.** The first release run published the
+  tag, the archives and their checksums, then failed to push the image with `403
+  Forbidden`. The GHCR package had been created by a user push rather than by a
+  workflow, and although it *was* linked to this repository — the
+  `org.opencontainers.image.source` label does that on its own — linkage is not
+  permission. Granting the repository's workflows write access is the package's own
+  **Inherit access from source repository** setting, and until that is enabled the
+  linked repository cannot even be added under Manage Actions access, because a
+  repository already attached to a package is excluded from that list. The
+  gate then made that permanent: it asked one question, "does the release exist", so
+  every later run skipped the image steps and 1.9.0 could never acquire an image. Two
+  artefacts now get two questions, `gh release view` and `docker manifest inspect`, so
+  either can be published on its own and a failure in one is recoverable by the next
+  run. A publish step that cannot be retried is not a publish step.
+
+  Publishing is also decided by the ref rather than by the event. An earlier version
+  of this checked the branch only for a `push`, so a `workflow_dispatch` from a feature
+  branch would have tagged and pushed an image built from that branch — a version tag
+  whose contents came from somewhere other than `main` is the same traceability failure
+  as a moving tag. Found while working out how to test the registry permission without
+  merging, which is a poor reason to have looked and a good reason to check.
+
+  The registry login runs *before* that question, which matters more than it looks:
+  this organisation keeps GHCR packages private, so an unauthenticated
+  `docker manifest inspect` answers `unauthorized`, and an exit code cannot tell that
+  from "missing". The gate would have rebuilt and re-pushed on every run to `main`,
+  leaving one version tag carrying changing content — the traceability failure that
+  pinning tags exists to prevent. Deciding whether a run may publish is now its own
+  step, so a fork's pull request never attempts a login it has no token for.
+
+- **The README overstated where versions come from.** It listed `package.json` among
+  the sources of exact `name@version` matches. A `package.json` contributes only its
+  own top-level `name` and `version` — useful when scanning a checkout of a
+  compromised package's source — and never its dependencies' pins, because only a
+  lockfile records what is installed. So a project pinning `"keyv": "6.0.0"` with no
+  lockfile raised nothing while the documentation implied otherwise. Found by scanning
+  exactly that through the published one-liner. The check table now says what each
+  source provides, and Limitations carries the gap.
+
 - **`tests/Dockerfile.pwsh` hardcoded `arm64`.** `ARG TARGETARCH=arm64` is only a
   default when the builder does not inject the value, and on the CI runner it won —
   so the first amd64 build of the PowerShell test image fetched an arm64 tarball and

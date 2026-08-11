@@ -281,7 +281,7 @@ Twenty-two check identifiers, each reporting `CRITICAL`, `HIGH`, `MEDIUM` or
 | `app-bundle` | CRITICAL–INFO | Electron `.asar` archives and installed application bundles: a packed payload, the dropper, worm content signatures in bundled code (HIGH and above only — a bundle holds the app's whole dependency tree), and affected package families shipped inside. A family hit in a bundle built before the campaign began is INFO, since it cannot carry a trojanised release |
 | `workflow` | CRITICAL–INFO | `codeql_analysis.yml` carrying worm indicators, `shai-hulud-workflow.yml`, `formatter_*.yml`, `SHA1HULUD` runners, workflows serialising the whole `secrets` context |
 | `signature` | CRITICAL–INFO | 28 content signatures: campaign markers, `npm-cache[.]com`, the Ethereum contract, the pinned Bun release, IMDS and Vault harvesting |
-| `compromised-version` | HIGH | Exact `name@version` matches in `package.json`, `package-lock.json`, `npm-shrinkwrap.json`, `pnpm-lock.yaml`, `yarn.lock` (v1 and Berry), `bun.lock`, `bun.lockb`, `go.mod` and `go.sum`. npm lockfiles are walked structurally, so minified ones resolve the same as pretty-printed ones |
+| `compromised-version` | HIGH | Exact `name@version` matches from `package-lock.json`, `npm-shrinkwrap.json`, `pnpm-lock.yaml`, `yarn.lock` (v1 and Berry), `bun.lock`, `bun.lockb`, `go.mod` and `go.sum` — plus a `package.json`'s **own** top-level `name` and `version`, which catches a checkout of a compromised package's source. Dependency ranges declared in `package.json` are not a source: only a lockfile says what is actually installed. See [Limitations](#limitations). npm lockfiles are walked structurally, so minified ones resolve the same as pretty-printed ones |
 | `affected-family` | MEDIUM–INFO | Dependencies in a scope the worm republished, where the exact version is unconfirmed |
 | `git-artefact` | CRITICAL–HIGH | Worm branch names, and commits authored as `claude@users.noreply.github.com` with subject `chore: update config` |
 | `package-cache` | MEDIUM | A compromised tarball in the npm, pnpm, yarn or bun cache — proof a bad version was downloaded here at some point |
@@ -876,6 +876,14 @@ Stated plainly, because a security tool that oversells itself is worse than none
   committed seed holds the confirmed subset. `--update` closes most of the gap and
   the scanner reports when its list is stale, but a version published since the
   last refresh will not match. `--verify` settles individual cases.
+- **Version matching needs a lockfile or `node_modules`.** Dependencies are resolved
+  from lockfiles and from what is on disk; a `package.json` contributes only its own
+  `name` and `version`. So a project that pins `"keyv": "6.0.0"` in `dependencies`,
+  commits no lockfile and has not installed yet raises nothing, and a range like
+  `"^6.0.0"` cannot be resolved to a version at all. The behavioural checks are
+  unaffected — they look at hooks, artefacts and content, not at declared versions —
+  and `--verify keyv@6.0.0` settles any single pin. This was found by scanning a
+  hand-written `package.json` through the one-liner and getting a clean result.
 - **Detection is artefact-based.** A repacked payload with new filenames and a new
   hash evades `malicious-file` and `hash-match`. The behavioural checks —
   `install-hook`, `ide-persistence`, `publish-manifest`, `signature` — are the
