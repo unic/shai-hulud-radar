@@ -44,8 +44,9 @@ docker run --rm -v "$PWD:/scan:ro" alpine:3.20 sh -c \
 ```
 
 The container form needs no registry and no clone — a public base image plus the
-bootstrap. A prebuilt image exists at `ghcr.io/unic/shai-hulud-radar`, but Unic's
-organisation policy keeps GHCR packages private, so pulling it needs
+bootstrap. That is the one to use from outside Unic: a prebuilt image exists at
+`ghcr.io/unic/shai-hulud-radar`, but organisation policy fixes GHCR packages as
+private and no repository or package admin can change it, so pulling it needs
 `docker login ghcr.io` with a token carrying `read:packages`. See
 [Run it in a container](#run-it-in-a-container).
 
@@ -389,9 +390,11 @@ docker run --rm -v "$PWD:/scan:ro" alpine:3.20 sh -c \
   'apk add -q bash && wget -qO- https://raw.githubusercontent.com/unic/shai-hulud-radar/main/get.sh | sh -s -- /scan'
 ```
 
-**The published image, if you can authenticate.** Unic's organisation policy keeps
-GHCR packages private — the visibility setting is disabled for administrators to
-change — so this needs a token with `read:packages`:
+**The published image, if you can authenticate.** It is private, and staying that
+way: Unic's organisation policy fixes GHCR package visibility, and neither a
+repository admin nor the package owner can override it — the control reads *"Setting
+is disabled by organization administrators."* So this is the internal route, and it
+needs a token with `read:packages`:
 
 ```bash
 gh auth token | docker login ghcr.io -u YOUR_GITHUB_USER --password-stdin
@@ -511,12 +514,13 @@ fields in the manifest and ignore the workflow entirely.
 changes engine is a scan whose findings cannot be attributed. Bump the manifest
 deliberately when you publish.
 
-**The image is private, and cannot currently be made public.** A GHCR package's
-visibility is a separate setting from the repository's, and in the `unic`
-organisation that setting is disabled: *"Setting is disabled by organization
-administrators."* So an anonymous `docker pull` returns `403` even though this
-repository is public, and the namespace needs a pull secret named in the pod spec —
-there is a commented `imagePullSecrets` block in the manifest:
+**The image is private and cannot be made public.** A GHCR package's visibility is a
+separate setting from the repository's, and in the `unic` organisation it is fixed at
+the organisation level: the control reads *"Setting is disabled by organization
+administrators"* for a repository admin and for the package owner alike. So an
+anonymous `docker pull` returns `403` even though this repository is public. Treat
+that as settled rather than as a task — the pull secret below is required, and there
+is a commented `imagePullSecrets` block in the manifest:
 
 ```bash
 kubectl -n security create secret docker-registry ghcr \
