@@ -87,7 +87,7 @@ param(
 $ErrorActionPreference = 'Continue'
 $ProgressPreference = 'SilentlyContinue'
 
-$RadarVersion = '1.9.0'
+$RadarVersion = '1.10.0'
 $SelfDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $IocDir = if ($env:HULUD_IOC_DIR) { $env:HULUD_IOC_DIR } else { Join-Path $SelfDir 'iocs' }
 $GitSince = if ($env:HULUD_GIT_SINCE) { $env:HULUD_GIT_SINCE } else { '2026-07-01' }
@@ -952,6 +952,81 @@ function Get-TopLevelNameVersionByWalk {
 	return $null
 }
 
+# Walks the JSON text and returns the dependency ranges a manifest *declares*, as
+# "name`trange" strings. Same character machine as the walker above, tracking the key
+# that opened each object so a minified manifest reads identically to a pretty-printed
+# one, and for the same reason: ConvertFrom-Json refuses any document holding a
+# property whose name is the empty string.
+#
+# Declared is not installed. `"keyv": "6.0.0"` says what a future install would fetch,
+# and `"keyv": "^6.0.0"` cannot be resolved to a version at all without a registry, so
+# Test-Packages grades these below anything a lockfile produces. "overrides" and
+# "resolutions" are deliberately not read: they modify a resolution rather than declare
+# one, and a lockfile is present in every project using them seriously.
+function Get-DeclaredDependencies {
+	param([string]$File)
+	$body = Get-Content -LiteralPath $File -Raw -ErrorAction SilentlyContinue
+	if (-not $body) { return ,@() }
+
+	$maps = @('dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies')
+	$found = New-Object System.Collections.ArrayList
+	$depth = 0
+	$inStr = $false
+	$esc = $false
+	$buf = New-Object System.Text.StringBuilder
+	$pend = ''
+	$curKey = ''
+	$expect = $false
+	$objKey = @{}
+
+	foreach ($ch in $body.ToCharArray()) {
+		$c = [string]$ch
+		if ($inStr) {
+			if ($esc) { $esc = $false; $null = $buf.Append($c); continue }
+			if ($c -eq '\') { $esc = $true; continue }
+			if ($c -eq '"') {
+				$inStr = $false
+				$tok = $buf.ToString()
+				if ($expect) { $null = $found.Add("$curKey`t$tok"); $expect = $false }
+				else { $pend = $tok }
+				continue
+			}
+			$null = $buf.Append($c)
+			continue
+		}
+		switch ($c) {
+			'"' { $inStr = $true; $null = $buf.Clear() }
+			'{' { $depth++; $objKey[$depth] = $pend; $pend = '' }
+			'[' { $depth++; $objKey[$depth] = $pend; $pend = '' }
+			'}' { $objKey.Remove($depth); $depth-- }
+			']' { $objKey.Remove($depth); $depth-- }
+			':' {
+				$curKey = $pend
+				if ($depth -eq 2 -and $objKey.ContainsKey(2) -and $maps -contains $objKey[2]) { $expect = $true }
+			}
+			',' { $expect = $false }
+		}
+	}
+	# Comma, not enumeration: an empty set emits nothing and the caller gets $null
+	# rather than an empty collection. See the note in CLAUDE.md.
+	return ,$found
+}
+
+# True when a declared range is a single version rather than a range. npm resolves
+# everything else only against a registry: ^6.0.0, ~6.0, >=6, 6.x, 6.2, *, latest,
+# workspace:*, npm:x@6.0.0 and a git URL all fail here, and correctly so.
+# 1.2.3-beta.1+build passes.
+#
+# The prerelease and build parts need their own leading - or +, or the pattern accepts
+# 1.2.3.4 as a version. That is not a version at all, and treating it as an exact pin
+# skips the family check that would otherwise look at it. They are two separate optional
+# groups, because one combined group rejects 1.2.3-beta.1+build, which is a single
+# version and has to pass.
+function Test-ExactVersion {
+	param([string]$Range)
+	return ($Range -match '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$')
+}
+
 function Get-TopLevelNameVersion {
 	param([string]$File)
 	$body = Get-Content -LiteralPath $File -Raw -ErrorAction SilentlyContinue
@@ -1140,10 +1215,30 @@ function Test-Packages {
 	}
 
 	$goHits = @{}
+	$declared = New-Object System.Collections.ArrayList
 	foreach ($f in $script:ArtefactFiles) {
 		$name = ($f -split '/')[-1]
 		switch ($name) {
-			'package.json' { $e = Get-TopLevelNameVersion $f; if ($e) { Register $e $f } }
+			'package.json' {
+				$e = Get-TopLevelNameVersion $f
+				if ($e) { Register $e $f }
+				# Declared dependencies, but only where nothing authoritative sits beside
+				# them. A lockfile or an installed tree says what is really there; a
+				# manifest only says what an install would fetch, so reading it where
+				# better evidence exists would report the same package twice at two
+				# severities.
+				$dir = Split-Path -Parent $f
+				$authoritative = $false
+				foreach ($sib in @('package-lock.json', 'npm-shrinkwrap.json', 'pnpm-lock.yaml',
+						'yarn.lock', 'bun.lock', 'bun.lockb', 'node_modules')) {
+					if (Test-Path -LiteralPath (Join-Path $dir $sib)) { $authoritative = $true; break }
+				}
+				if (-not $authoritative) {
+					foreach ($d in (Get-DeclaredDependencies $f)) {
+						$null = $declared.Add([PSCustomObject]@{ Entry = $d; File = $f })
+					}
+				}
+			}
 			'package-lock.json' { foreach ($e in (Get-PackageLockEntries $f)) { Register $e $f } }
 			'npm-shrinkwrap.json' { foreach ($e in (Get-PackageLockEntries $f)) { Register $e $f } }
 			'pnpm-lock.yaml' { foreach ($e in (Get-PnpmLockEntries $f)) { Register $e $f } }
@@ -1188,6 +1283,52 @@ function Test-Packages {
 			if ($isMatch) {
 				$parts = $entry -split ':', 2
 				Add-Finding $fam.Severity 'affected-family' "$($parts[0])@$($parts[1])" $fam.Label
+			}
+		}
+	}
+
+	# Declared, not resolved. A project with no lockfile and no installed tree still
+	# states what an install would fetch, and the version checks used to say nothing at
+	# all about it — a manifest pinning "keyv": "6.0.0" scanned clean, which is the
+	# worst answer a scanner can give. Graded below what a lockfile earns, because a
+	# declaration is intent rather than evidence:
+	#
+	#   exact pin, on the compromised list   MEDIUM, compromised-version
+	#   any range, in an affected family     INFO,   affected-family
+	#
+	# INFO for ranges is deliberate. ^6.0.0 cannot be resolved without a registry, so
+	# the finding is a prompt to check rather than a claim, and it stays below the
+	# documented -FailOn MEDIUM gate: nobody's pipeline should turn red over a caret.
+	$installedNames = New-Object System.Collections.Generic.HashSet[string]
+	foreach ($entry in $provenance.Keys) { $null = $installedNames.Add(($entry -split ':', 2)[0]) }
+
+	foreach ($d in $declared) {
+		$dparts = $d.Entry -split "`t", 2
+		if ($dparts.Count -ne 2) { continue }
+		$depName = $dparts[0]
+		$depRange = $dparts[1]
+		# Anything authoritative wins. In a monorepo the root lockfile resolves a
+		# workspace package's dependencies even though no lockfile sits beside it.
+		if ($installedNames.Contains($depName)) { continue }
+
+		if (Test-ExactVersion $depRange) {
+			if ($IocPackages.Contains("${depName}:${depRange}")) {
+				Add-Finding 'MEDIUM' 'compromised-version' (Get-NormalisedPath $d.File) `
+					"$depName@$depRange is a known compromised release, pinned exactly in this manifest — there is no lockfile or node_modules here, so it is declared rather than installed; remove the pin, and treat any machine that has run an install in this project as affected"
+			}
+			continue
+		}
+
+		foreach ($fam in $IocFamilies) {
+			$isFamMatch = $false
+			if ($fam.Pattern.EndsWith('/')) {
+				if ($depName.StartsWith($fam.Pattern)) { $isFamMatch = $true }
+			} elseif ($depName -eq $fam.Pattern) {
+				$isFamMatch = $true
+			}
+			if ($isFamMatch) {
+				Add-Finding 'INFO' 'affected-family' (Get-NormalisedPath $d.File) `
+					"$depName is declared as ""$depRange"" and belongs to an affected family — a range cannot be resolved to a version without a lockfile, so run 'radar.ps1 -Verify $depName@VERSION' against whatever an install produces, or commit the lockfile"
 			}
 		}
 	}

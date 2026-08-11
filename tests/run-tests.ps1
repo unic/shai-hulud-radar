@@ -46,10 +46,16 @@ function Invoke-Scan {
 	try { return ($out -join "`n") | ConvertFrom-Json } catch { return $null }
 }
 
+# The substring is escaped, because -like treats *, ? and [ as pattern syntax. Every
+# assertion here means a literal substring, and a detail string holding a bracket or a
+# star would otherwise match — or fail to match — for reasons nothing in the test says.
+# Escaping rather than switching to .Contains keeps -like's case-insensitivity, so no
+# existing assertion changes meaning.
 function Assert-Has {
 	param($Report, [string]$Check, [string]$Substring, [string]$Desc)
 	if ($null -eq $Report) { Bad $Desc 'report did not parse as JSON'; return }
-	$hit = $Report.findings | Where-Object { $_.check -eq $Check -and ($_.detail -like "*$Substring*" -or $_.location -like "*$Substring*") }
+	$pat = '*' + [System.Management.Automation.WildcardPattern]::Escape($Substring) + '*'
+	$hit = $Report.findings | Where-Object { $_.check -eq $Check -and ($_.detail -like $pat -or $_.location -like $pat) }
 	if ($hit) { Ok $Desc } else { Bad $Desc "expected check=$Check containing '$Substring'" }
 }
 
@@ -58,6 +64,17 @@ function Assert-Count {
 	if ($null -eq $Report) { Bad $Desc 'report did not parse as JSON'; return }
 	$got = $Report.counts.$Key
 	if ($got -eq $Expected) { Ok $Desc } else { Bad $Desc "expected $Expected, got $got" }
+}
+
+# The check may fire; this particular finding must not. Asking "did the check fire at
+# all" is a different question, and answering it where the check legitimately fires
+# elsewhere in the same report gives a failure that reads like a regression.
+function Assert-Lacks {
+	param($Report, [string]$Check, [string]$Substring, [string]$Desc)
+	if ($null -eq $Report) { Bad $Desc 'report did not parse as JSON'; return }
+	$pat = '*' + [System.Management.Automation.WildcardPattern]::Escape($Substring) + '*'
+	$hit = $Report.findings | Where-Object { $_.check -eq $Check -and ($_.detail -like $pat -or $_.location -like $pat) }
+	if ($hit) { Bad $Desc "check=$Check containing '$Substring' should not be reported" } else { Ok $Desc }
 }
 
 Write-Output '== 1. self-check: the scanner runs and reports valid JSON'
@@ -552,6 +569,53 @@ foreach ($psFile in $psFiles) {
 }
 
 Write-Output ''
+Write-Output '== 14b. declared dependencies, where no lockfile resolves them'
+# A manifest with no lockfile and no node_modules used to scan clean even when it
+# pinned a compromised version exactly. Declared is graded below installed, because a
+# declaration is intent rather than evidence: an exact pin is MEDIUM, and a range is
+# INFO because it cannot be resolved to a version without a registry.
+$r = Invoke-Scan (Join-Path $Cases 'declared-only/pretty')
+Assert-Has $r 'compromised-version' 'keyv@6.0.0 is a known compromised release, pinned exactly' 'an exact pin with no lockfile is reported'
+Assert-Has $r 'compromised-version' 'flat-cache@6.1.24' 'devDependencies are read too'
+Assert-Has $r 'compromised-version' 'declared rather than installed' 'the detail says the version is declared, not resolved'
+Assert-Has $r 'affected-family' '@onereach/sdk is declared as' 'a range in an affected family is reported'
+Assert-Count $r 'high' 0 'nothing is reported at HIGH: no lockfile resolved anything here'
+Assert-Count $r 'medium' 2 'the two exact pins are the only MEDIUM findings'
+Assert-Lacks $r 'compromised-version' 'left-pad' 'a pin that is not on the compromised list stays quiet'
+
+# The exact-version classifier, asserted through behaviour rather than by calling it: an
+# exact pin skips the family check, a range does not. Both of these are in an affected
+# scope, so the family finding is present for exactly one of them.
+Assert-Lacks $r 'affected-family' '@keyv/exact-prerelease' '1.2.3-beta.1+build is an exact version, so the family check is skipped'
+Assert-Has $r 'affected-family' '@keyv/four-parts is declared as' '1.2.3.4 is not a version, so it is treated as a range and the family check runs'
+
+# Minified, to prove the walk is structural. A line scan puts the manifest's own
+# version and a dependency range on the same line and mis-associates them.
+$r = Invoke-Scan (Join-Path $Cases 'declared-only/minified')
+Assert-Has $r 'compromised-version' 'keyv@6.0.0 is a known compromised release, pinned exactly' 'a minified manifest resolves its pins identically'
+Assert-Has $r 'affected-family' '@keyv/redis is declared as' 'a scoped range in an affected family is reported'
+
+# A lockfile is authoritative, so the manifest beside it must not be read a second
+# time — the same package would otherwise appear at HIGH and MEDIUM at once.
+$r = Invoke-Scan (Join-Path $Cases 'infected-2026-08')
+Assert-Has $r 'compromised-version' 'remove it and the lockfile entry' 'with a lockfile present the finding stays at HIGH'
+Assert-Lacks $r 'compromised-version' 'pinned exactly in this manifest' 'a manifest beside a lockfile is not graded a second time'
+
+# The assertion above passes for two reasons at once — the lockfile resolves keyv, so
+# the already-resolved guard suppresses the manifest even if the lockfile *presence*
+# test is wrong. radar.sh tested several siblings with one `ls -d`, which exits
+# non-zero when any operand is missing, so every project with a lockfile read as having
+# none; this engine looped per sibling and was right, and the two disagreed on exactly
+# this shape. Only a lockfile that resolves nothing separates the two guards.
+$r = Invoke-Scan (Join-Path $Cases 'declared-only/stale-lockfile')
+Assert-Lacks $r 'compromised-version' 'pinned exactly in this manifest' 'a lockfile that resolves nothing still counts as authoritative'
+Assert-Count $r 'medium' 0 'a stale lockfile does not turn a pin into a MEDIUM'
+# 1.2.3.4 is not a version, and is declared in the same fixture. Classifying it as an
+# exact pin would also skip the family check, so an invalid spec would be dropped in
+# silence rather than examined.
+Assert-Lacks $r 'compromised-version' 'quad' 'a four-component version is not treated as an exact pin'
+
+Write-Output ''
 Write-Output '== 15. engine age'
 # An old engine reports clean because its checks predate the wave, so the age of the
 # tool is part of the result. No network and no file dates are involved: the age comes
@@ -700,7 +764,8 @@ if ((Get-Command git -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath
 			'lockfile-variants', 'lockfile-variants/pnpm', 'lockfile-variants/npm-minified-v1',
 			'lockfile-variants/npm-minified-v3', 'app-bundles/infected', 'app-bundles/clean',
 			'app-bundles/dated', 'app-bundles/sdk-noise', 'false-positives', 'npm-cache',
-			'broken-git/package.json', 'fake-ps.sh')) {
+			'broken-git/package.json', 'fake-ps.sh', 'declared-only/pretty', 'declared-only/minified',
+			'declared-only/stale-lockfile')) {
 		if (Test-Path -LiteralPath (Join-Path $Cases $fixture)) {
 			Ok "fixture $fixture is present"
 		} else {

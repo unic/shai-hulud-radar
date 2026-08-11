@@ -69,6 +69,21 @@ assert_absent() {
 	fi
 }
 
+# assert_lacks CHECK DETAIL_SUBSTRING DESCRIPTION
+# The check may fire; this particular finding must not. `assert_absent` cannot express
+# that — it asks whether the check fired at all — and using it where a check
+# legitimately fires elsewhere in the same report gives a failure that reads like a
+# regression. Same single awk pass as assert_has, for the same SIGPIPE reason.
+assert_lacks() {
+	if awk -v c="\"check\": \"$1\"" -v s="$2" \
+		'index($0, c) > 0 && index($0, s) > 0 { found = 1 } END { exit !found }' \
+		"$WORK/out.json"; then
+		bad "$3" "check=$1 containing '$2' should not be reported"
+	else
+		ok "$3"
+	fi
+}
+
 echo "== 1. self-check: the scanner runs and reports valid JSON"
 rc="$(scan "$CASES/clean-project" --no-git)"
 if grep -q '"tool": "shai-hulud-radar"' "$WORK/out.json"; then ok "JSON envelope emitted"; else bad "JSON envelope emitted" "$(head -5 "$WORK/err.txt")"; fi
@@ -574,6 +589,62 @@ while IFS= read -r ps1; do
 done < "$WORK/ps1-files.txt"
 
 echo
+echo "== 13b. declared dependencies, where no lockfile resolves them"
+# A manifest with no lockfile and no node_modules used to scan clean even when it
+# pinned a compromised version exactly. Declared is graded below installed, because a
+# declaration is intent rather than evidence: an exact pin is MEDIUM, and a range is
+# INFO because it cannot be resolved to a version without a registry.
+rc="$(scan "$CASES/declared-only/pretty" --no-git)"
+assert_has compromised-version 'keyv@6.0.0 is a known compromised release, pinned exactly' \
+	"an exact pin with no lockfile is reported"
+assert_has compromised-version 'flat-cache@6.1.24' "devDependencies are read too"
+assert_has compromised-version 'declared rather than installed' \
+	"the detail says the version is declared, not resolved"
+assert_has affected-family '@onereach/sdk is declared as' \
+	"a range in an affected family is reported"
+assert_count high 0 "nothing is reported at HIGH: no lockfile resolved anything here"
+assert_count medium 2 "the two exact pins are the only MEDIUM findings"
+assert_lacks compromised-version 'left-pad' "a pin that is not on the compromised list stays quiet"
+
+# The exact-version classifier, asserted through behaviour rather than by calling it:
+# an exact pin skips the family check, a range does not. Both of these are in an
+# affected scope, so the family finding is present for exactly one of them.
+assert_lacks affected-family '@keyv/exact-prerelease' \
+	"1.2.3-beta.1+build is an exact version, so the family check is skipped"
+assert_has affected-family '@keyv/four-parts is declared as' \
+	"1.2.3.4 is not a version, so it is treated as a range and the family check runs"
+
+# Minified, to prove the walk is structural. A line scan puts the manifest's own
+# version and a dependency range on the same line and mis-associates them.
+rc="$(scan "$CASES/declared-only/minified" --no-git)"
+assert_has compromised-version 'keyv@6.0.0 is a known compromised release, pinned exactly' \
+	"a minified manifest resolves its pins identically"
+assert_has affected-family '@keyv/redis is declared as' "a scoped range in an affected family is reported"
+
+# A lockfile is authoritative, so the manifest beside it must not be read a second
+# time — the same package would otherwise appear at HIGH and MEDIUM at once.
+rc="$(scan "$CASES/infected-2026-08" --no-git)"
+assert_has compromised-version 'keyv@6.0.0 is a known compromised release — remove it' \
+	"with a lockfile present the finding stays at HIGH"
+assert_lacks compromised-version 'pinned exactly in this manifest' \
+	"a manifest beside a lockfile is not graded a second time"
+
+# The assertion above passed for the wrong reason: the lockfile resolved keyv, so the
+# already-resolved guard suppressed the manifest even while the lockfile *presence*
+# test was broken. `ls -d a b c` exits non-zero when any operand is missing, and a
+# project has exactly one lockfile, so every project with one was read as having none.
+# Here the lockfile resolves nothing the manifest declares, which is the only shape
+# that separates the two guards — and the shape the two engines disagreed on.
+rc="$(scan "$CASES/declared-only/stale-lockfile" --no-git)"
+assert_lacks compromised-version 'pinned exactly in this manifest' \
+	"a lockfile that resolves nothing still counts as authoritative"
+assert_count medium 0 "a stale lockfile does not turn a pin into a MEDIUM"
+# 1.2.3.4 is not a version, and is declared in the same fixture. Classifying it as an
+# exact pin would also skip the family check, so an invalid spec would be dropped in
+# silence rather than examined.
+assert_lacks compromised-version 'quad' "a four-component version is not treated as an exact pin"
+
+echo
 echo "== 14. engine age"
 # An old engine reports clean because its checks predate the wave, so the age of the
 # tool is part of the result. No network and no file dates are involved: the age comes
@@ -707,7 +778,8 @@ if command -v git >/dev/null 2>&1 && git_safe -C "$ROOT" rev-parse --git-dir >/d
 		lockfile-variants lockfile-variants/pnpm lockfile-variants/npm-minified-v1 \
 		lockfile-variants/npm-minified-v3 app-bundles/infected app-bundles/clean \
 		app-bundles/dated app-bundles/sdk-noise false-positives npm-cache \
-		broken-git/package.json fake-ps.sh; do
+		broken-git/package.json fake-ps.sh declared-only/pretty declared-only/minified \
+		declared-only/stale-lockfile; do
 		if [ -e "$CASES/$fixture" ]; then
 			ok "fixture $fixture is present"
 		else

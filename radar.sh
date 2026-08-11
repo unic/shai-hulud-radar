@@ -22,7 +22,7 @@
 
 set -uo pipefail
 
-VERSION="1.9.0"
+VERSION="1.10.0"
 
 # ---------------------------------------------------------------------------
 # Locate self and the IoC set
@@ -543,6 +543,54 @@ BEGIN { depth = 0; instr = 0; esc = 0; buf = ""; pend = ""; key = ""; expect = 0
 	}
 }
 END { if (name != "" && version != "") print name ":" version }
+'
+
+# ---------------------------------------------------------------------------
+# JSON-lite extractor: the dependency ranges a package.json *declares*
+#
+# Same character machine as above, tracking the key that opened each object so a
+# minified manifest reads identically to a pretty-printed one. Emits
+# NAME<TAB>RANGE for every entry of the four standard dependency maps.
+#
+# Declared is not installed, which is the whole reason this is separate from the
+# lockfile parsers: `"keyv": "6.0.0"` says what a future install would fetch, and
+# `"keyv": "^6.0.0"` cannot be resolved to a version at all without a registry.
+# check_packages grades them accordingly. "overrides" and "resolutions" are
+# deliberately not read: they modify a resolution rather than declare one, and a
+# lockfile is present in every project that uses them seriously.
+# ---------------------------------------------------------------------------
+
+AWK_PKGDEPS='
+BEGIN { depth = 0; instr = 0; esc = 0; buf = ""; pend = ""; curkey = ""; expect = 0 }
+{
+	line = $0
+	n = length(line)
+	for (i = 1; i <= n; i++) {
+		c = substr(line, i, 1)
+		if (instr) {
+			if (esc) { esc = 0; buf = buf c; continue }
+			if (c == "\\") { esc = 1; continue }
+			if (c == "\"") {
+				instr = 0
+				if (expect == 1) { print curkey "\t" buf; expect = 0 }
+				else { pend = buf }
+				continue
+			}
+			buf = buf c
+			continue
+		}
+		if (c == "\"") { instr = 1; buf = ""; continue }
+		if (c == "{" || c == "[") { depth++; objkey[depth] = pend; pend = ""; continue }
+		if (c == "}" || c == "]") { delete objkey[depth]; depth--; continue }
+		if (c == ":") {
+			curkey = pend
+			if (depth == 2 && (objkey[2] == "dependencies" || objkey[2] == "devDependencies" \
+				|| objkey[2] == "optionalDependencies" || objkey[2] == "peerDependencies")) expect = 1
+			continue
+		}
+		if (c == ",") { expect = 0; continue }
+	}
+}
 '
 
 # ---------------------------------------------------------------------------
@@ -1279,8 +1327,9 @@ check_strings() {
 # ---------------------------------------------------------------------------
 
 collect_installed() {
-	local prov="$WORK/installed_prov.tsv" out="$WORK/installed.txt" f
+	local prov="$WORK/installed_prov.tsv" out="$WORK/installed.txt" f dir sib authoritative
 	: > "$prov"
+	: > "$WORK/declared.tsv"
 
 	# Each entry keeps the file it came from, so a hit names the project rather
 	# than only the package.
@@ -1289,7 +1338,32 @@ collect_installed() {
 		case "${f##*/}" in
 			package.json)
 				printf '%s\n' "$f" >> "$MANIFESTS"
-				awk "$AWK_PKGNAME" "$f" 2>/dev/null | sed "s|\$|\t$f|" >> "$prov" ;;
+				awk "$AWK_PKGNAME" "$f" 2>/dev/null | sed "s|\$|\t$f|" >> "$prov"
+				# Declared dependencies, but only where nothing authoritative sits
+				# beside them. A lockfile or an installed tree says what is really
+				# there; a manifest only says what an install would fetch, so reading
+				# it where better evidence exists would report the same package twice
+				# at two severities.
+				#
+				# Tested one at a time, not as `ls -d a b c`: ls exits non-zero when
+				# *any* operand is missing, and a project has exactly one lockfile, so
+				# that test reported "nothing authoritative here" for every project
+				# that had one. The declared-dependency grading then ran anyway and
+				# emitted a finding whose own text said "there is no lockfile or
+				# node_modules here" — false, in a security tool's own explanation.
+				# radar.ps1 looped per sibling and was right, so the two engines
+				# disagreed on any project whose lockfile did not happen to mention
+				# the pinned package, which is the one case the suite did not cover.
+				dir="${f%/package.json}"
+				authoritative=0
+				for sib in package-lock.json npm-shrinkwrap.json pnpm-lock.yaml \
+					yarn.lock bun.lock bun.lockb node_modules
+				do
+					if [ -e "$dir/$sib" ]; then authoritative=1; break; fi
+				done
+				if [ "$authoritative" = 0 ]; then
+					awk "$AWK_PKGDEPS" "$f" 2>/dev/null | sed "s|\$|\t$f|" >> "$WORK/declared.tsv"
+				fi ;;
 			package-lock.json|npm-shrinkwrap.json)
 				printf '%s\n' "$f" >> "$LOCKFILES"; parse_package_lock "$f" | sed "s|\$|\t$f|" >> "$prov" ;;
 			pnpm-lock.yaml)
@@ -1303,6 +1377,22 @@ collect_installed() {
 
 	sort -u "$prov" > "$prov.s" && mv "$prov.s" "$prov"
 	cut -f1 "$prov" | sort -u > "$out"
+}
+
+# is_exact_version RANGE -> true when a declared range is a single version rather
+# than a range. npm treats everything else as resolvable only against a registry:
+# `^6.0.0`, `~6.0`, `>=6`, `6.x`, `6.2`, `*`, `latest`, `workspace:*`, `npm:x@6.0.0`
+# and a git URL all fail here, and correctly so. `1.2.3-beta.1+build` passes.
+#
+# An ERE rather than shell globs. Globs cannot say "exactly three numeric
+# components": `[0-9]*.[0-9]*.[0-9]*` accepts `1.2.3.4`, which is not a version at
+# all, and treating it as an exact pin skips the family check that would otherwise
+# look at it. Costs one awk per declared dependency, and only manifests with no
+# lockfile beside them get here.
+is_exact_version() {
+	# Prerelease and build metadata are separate optional groups. One combined group
+	# rejects `1.2.3-beta.1+build`, which is a single version and has to pass.
+	printf '%s\n' "$1" | awk '/^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$/ { found = 1 } END { exit !found }'
 }
 
 # provenance_of NAME:VERSION -> comma-separated list of files, capped
@@ -1350,6 +1440,45 @@ check_packages() {
 				add_finding "$severity" "affected-family" "${entry%%:*}@${entry##*:}" "$label"
 			done
 		done < "$FAM_LIST"
+	fi
+
+	# Declared, not resolved. A project with no lockfile and no installed tree still
+	# states what an install would fetch, and the version checks used to say nothing
+	# at all about it — a manifest pinning "keyv": "6.0.0" scanned clean, which is the
+	# worst answer a scanner can give. Graded below what a lockfile earns, because a
+	# declaration is intent rather than evidence:
+	#
+	#   exact pin, on the compromised list   MEDIUM, compromised-version
+	#   any range, in an affected family     INFO,   affected-family
+	#
+	# INFO for ranges is deliberate. `^6.0.0` cannot be resolved without a registry,
+	# so the finding is a prompt to check rather than a claim, and it stays below the
+	# documented --fail-on MEDIUM gate: nobody's pipeline should turn red over a caret.
+	if [ -s "$WORK/declared.tsv" ]; then
+		while IFS="$(printf '\t')" read -r dname drange dfile; do
+			[ -n "${dname:-}" ] || continue
+			# Anything authoritative wins. In a monorepo the root lockfile resolves a
+			# workspace package's dependencies even though no lockfile sits beside it.
+			awk -F: -v n="$dname" '$1 == n { found = 1; exit } END { exit !found }' \
+				"$WORK/installed.txt" 2>/dev/null && continue
+
+			if is_exact_version "$drange"; then
+				grep -q -x -F "$dname:$drange" "$PKG_LIST" 2>/dev/null || continue
+				add_finding "MEDIUM" "compromised-version" "$dfile" \
+					"$dname@$drange is a known compromised release, pinned exactly in this manifest — there is no lockfile or node_modules here, so it is declared rather than installed; remove the pin, and treat any machine that has run an install in this project as affected"
+				continue
+			fi
+
+			while IFS='|' read -r pattern severity label; do
+				[ -n "${pattern:-}" ] || continue
+				case "$pattern" in
+					*/) case "$dname" in "$pattern"*) ;; *) continue ;; esac ;;
+					*)  [ "$dname" = "$pattern" ] || continue ;;
+				esac
+				add_finding "INFO" "affected-family" "$dfile" \
+					"$dname is declared as \"$drange\" and belongs to an affected family — a range cannot be resolved to a version without a lockfile, so run 'radar.sh --verify $dname@VERSION' against whatever an install produces, or commit the lockfile"
+			done < "$FAM_LIST"
+		done < "$WORK/declared.tsv"
 	fi
 
 	# Go modules
