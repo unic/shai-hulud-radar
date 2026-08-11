@@ -170,6 +170,28 @@ function Install-Release {
 			Stop-WithError "no checksum file beside $archive -- refusing to unpack an archive that cannot be verified"
 		}
 
+		# Read the entry list before extracting, and refuse anything outside the one
+		# directory the archive is supposed to contain.
+		#
+		# The checksum does not make this unnecessary. It proves the archive is the
+		# one published beside that .sha256 -- corruption and interference in transit
+		# -- and nothing more, because whoever could replace the archive could
+		# replace the sum with it. Expand-Archive is understood to reject traversal
+		# itself, but "understood to" is not an assertion, and get.sh checks the same
+		# thing for the tarball.
+		Add-Type -AssemblyName System.IO.Compression.FileSystem
+		$zipFile = [System.IO.Compression.ZipFile]::OpenRead($zip)
+		try {
+			foreach ($entry in $zipFile.Entries) {
+				$name = $entry.FullName -replace '\\', '/'
+				if ($name -notlike "$base/*" -or $name -like '*../*') {
+					Stop-WithError "$archive holds a member outside $base/ -- refusing to extract it: $name"
+				}
+			}
+		} finally {
+			$zipFile.Dispose()
+		}
+
 		Expand-Archive -LiteralPath $zip -DestinationPath $tmp -Force
 		$unpacked = Join-Path $tmp $base
 		if (-not (Test-Path -LiteralPath (Join-Path $unpacked 'radar.ps1'))) {
@@ -179,10 +201,24 @@ function Install-Release {
 		# Rename into place, so an interrupted download can never leave a half-tree
 		# that the next run mistakes for a cache hit. A concurrent run that got
 		# there first wins; both trees are the same verified archive.
+		#
+		# The move is guarded rather than only preceded by a Test-Path: another run
+		# can create the destination between the two, and with
+		# ErrorActionPreference = 'Stop' that throws and kills a bootstrap whose
+		# work had in fact succeeded. get.sh tolerates the same race; this now
+		# matches it.
 		if (Test-Path -LiteralPath $Destination) {
 			Write-Note 'another run installed this version first, using it'
 		} else {
-			Move-Item -LiteralPath $unpacked -Destination $Destination
+			try {
+				Move-Item -LiteralPath $unpacked -Destination $Destination
+			} catch {
+				if (Test-Path -LiteralPath $Destination) {
+					Write-Note 'another run installed this version first, using it'
+				} else {
+					Stop-WithError "cannot move the unpacked release into ${Destination}: $($_.Exception.Message)"
+				}
+			}
 		}
 	} finally {
 		if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }

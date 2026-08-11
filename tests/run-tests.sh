@@ -552,7 +552,14 @@ echo "== 13. PowerShell sources can be read by Windows PowerShell 5.1"
 #
 # Every .ps1 in the repository is checked, found rather than listed: the hand-written
 # list this replaced would have missed get.ps1, and misses the next one too.
-for ps1 in $(find "$ROOT" -name '*.ps1' -not -path "$ROOT/test-cases/*" | sort); do
+#
+# Read line by line from a file, not `for ps1 in $(find ...)`: command substitution
+# splits on whitespace, so a checkout under a path with a space in it would silently
+# check two halves of a filename and pass. A file rather than a pipe, because a `while`
+# in a pipeline runs in a subshell and the PASS and FAIL counters would be lost with it.
+find "$ROOT" -name '*.ps1' -not -path "$ROOT/test-cases/*" | sort > "$WORK/ps1-files.txt"
+while IFS= read -r ps1; do
+	[ -n "$ps1" ] || continue
 	ps1_name="${ps1#$ROOT/}"
 	if LC_ALL=C grep -q '[^ -~	]' "$ps1"; then
 		if [ "$(head -c 3 "$ps1" | od -An -tx1 | tr -d ' \n')" = "efbbbf" ]; then
@@ -564,7 +571,7 @@ for ps1 in $(find "$ROOT" -name '*.ps1' -not -path "$ROOT/test-cases/*" | sort);
 	else
 		ok "$ps1_name is pure ASCII, so no encoding can misread it"
 	fi
-done
+done < "$WORK/ps1-files.txt"
 
 echo
 echo "== 14. engine age"
@@ -770,6 +777,29 @@ else
 		ok "the engine's exit code survives the bootstrap"
 	else
 		bad "the engine's exit code survives the bootstrap" "expected 1, got $BOOT_RC"
+	fi
+
+	# An archive holding anything outside its own directory must be refused before it
+	# is extracted, not after. tar writes as it reads, so a member with an absolute
+	# path or a ../ component lands wherever it points while the bootstrap is still
+	# deciding whether it likes the layout. A verified checksum does not help: it
+	# proves the archive is the one published next to that .sha256, and whoever could
+	# replace one could replace both. This fixture uses a root-level stray rather than
+	# a ../ member because tar strips leading ../ when creating an archive, which
+	# makes the traversal case unportable to construct — the guard is one condition.
+	printf 'stray\n' > "$WORK/stage/stray.txt"
+	( cd "$WORK/stage" && tar -czf "$WORK/assets/$BOOT_BASE.tar.gz" "$BOOT_BASE" stray.txt )
+	if [ "$BOOT_SHA" = "openssl-dgst" ]; then
+		( cd "$WORK/assets" && openssl dgst -sha256 "$BOOT_BASE.tar.gz" | sed 's/.*[= ]//' > "$BOOT_BASE.tar.gz.sha256" )
+	else
+		( cd "$WORK/assets" && $BOOT_SHA "$BOOT_BASE.tar.gz" > "$BOOT_BASE.tar.gz.sha256" )
+	fi
+	HULUD_ASSET_DIR="$WORK/assets" HULUD_VERSION="$BOOT_V" HULUD_CACHE="$WORK/cache3" \
+		HULUD_NO_UPDATE=1 sh "$ROOT/get.sh" --version >/dev/null 2>"$WORK/boot-err.txt" && BOOT_RC=0 || BOOT_RC=$?
+	if [ "$BOOT_RC" = "3" ] && grep -q 'outside' "$WORK/boot-err.txt" && [ ! -e "$WORK/cache3/stray.txt" ]; then
+		ok "an archive with a member outside its own directory is refused before extraction"
+	else
+		bad "an archive with a member outside its own directory is refused before extraction" "rc=$BOOT_RC $(head -2 "$WORK/boot-err.txt")"
 	fi
 
 	# A tampered archive must never reach the cache. This is the assertion that makes

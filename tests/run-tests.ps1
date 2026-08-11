@@ -206,6 +206,10 @@ if ($bad) {
 }
 Assert-Has $r 'app-bundle' 'node_modules/keyv' 'a flat-path asar header still resolves the keyv family'
 Assert-Has $r 'app-bundle' 'node_modules/cacheable-request' 'cacheable-request is matched on its own name'
+# The bash suite puts copies like this under $WORK, which its trap removes. This suite
+# has no trap, so each section cleans up after itself or the temp directory fills with
+# one abandoned bundle per run.
+Remove-Item -Recurse -Force $datedCopy -ErrorAction SilentlyContinue
 
 # A bundle whose only match is a cloud-metadata address is a bundled SDK, not a
 # finding: Claude, Postman and VS Code all tripped this on a real machine.

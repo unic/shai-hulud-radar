@@ -183,6 +183,24 @@ install_release() {
 	fi
 
 	command -v tar >/dev/null 2>&1 || die 'this needs tar'
+
+	# Read the member list before extracting, and refuse anything outside the one
+	# directory the archive is supposed to contain.
+	#
+	# The checksum does not make this unnecessary. It proves the archive is the one
+	# published beside that .sha256 — corruption and interference in transit — and
+	# nothing more, because whoever could replace the archive could replace the sum
+	# with it. So an absolute path or a ../ member would be written wherever it
+	# pointed, during extraction, before a single line here has looked at the
+	# result. Reading a 100 KB member list first costs nothing.
+	tar -tzf "$TMPDIR_SELF/$_arch" > "$TMPDIR_SELF/members.txt" 2>/dev/null \
+		|| die "cannot read the member list of $_arch"
+	awk -v p="$_base/" 'index($0, p) != 1 || index($0, "../") > 0' \
+		"$TMPDIR_SELF/members.txt" > "$TMPDIR_SELF/bad-members.txt" 2>/dev/null || true
+	if [ -s "$TMPDIR_SELF/bad-members.txt" ]; then
+		die "$_arch holds a member outside $_base/ — refusing to extract it: $(head -1 "$TMPDIR_SELF/bad-members.txt" | cut -c1-120)"
+	fi
+
 	tar -xzf "$TMPDIR_SELF/$_arch" -C "$TMPDIR_SELF" || die "cannot unpack $_arch"
 	[ -f "$TMPDIR_SELF/$_base/radar.sh" ] \
 		|| die "$_arch does not contain $_base/radar.sh — the archive layout changed"
