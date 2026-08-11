@@ -28,6 +28,14 @@ $Cases = Join-Path $Root 'test-cases'
 $script:Pass = 0
 $script:Fail = 0
 
+# The engine-age check reads released_epoch from the committed IoC manifest, and that
+# date only gets older. Without this pin, every Assert-Count 'medium' 0 below turns red
+# 90 days after each release, on the calendar rather than on a regression — and a suite
+# that fails for reasons no commit caused teaches people to ignore it. Section 15 sets
+# its own value per case, which is where the check is actually tested. It reaches the
+# bash child in the parity section too, which needs the same pin for the same reason.
+$env:HULUD_MAX_ENGINE_AGE_DAYS = '36500'
+
 function Ok { param($m) $script:Pass++; Write-Output "  PASS  $m" }
 function Bad { param($m, $d) $script:Fail++; Write-Output "  FAIL  $m"; if ($d) { Write-Output "        $d" } }
 
@@ -177,7 +185,17 @@ Assert-Has $r 'malicious-file' 'worm indicators present in the file' 'setup.mjs 
 
 Write-Output ''
 Write-Output '== 5e. application bundle dating and family boundaries'
-$r = Invoke-Scan (Join-Path $Cases 'app-bundles/dated')
+# The bundle must predate the campaign, and the date has to be set here rather than
+# carried by the fixture: git stores no mtime, so a fresh clone stamps checkout time on
+# every file and the bundle reads as built today. The fixture was backdated by hand in
+# one working copy, which passed there and failed the first time CI ran.
+$datedCopy = Join-Path ([System.IO.Path]::GetTempPath()) ('dated-' + [System.Guid]::NewGuid().ToString('N'))
+Copy-Item -Recurse (Join-Path $Cases 'app-bundles/dated') $datedCopy
+$backdate = [DateTime]::Parse('2025-10-06T00:00:00Z').ToUniversalTime()
+Get-ChildItem -LiteralPath $datedCopy -Recurse -File | ForEach-Object {
+	$_.LastWriteTimeUtc = $backdate
+}
+$r = Invoke-Scan $datedCopy
 Assert-Has $r 'app-bundle' 'before the campaign began' 'a bundle predating the campaign is reported at INFO, not MEDIUM'
 Assert-Count $r 'medium' 0 'a pre-campaign bundle raises no medium finding'
 $bad = $r.findings | Where-Object { $_.check -eq 'app-bundle' -and $_.detail -match 'node_modules/cacheable(?![-\w])' }
@@ -188,6 +206,10 @@ if ($bad) {
 }
 Assert-Has $r 'app-bundle' 'node_modules/keyv' 'a flat-path asar header still resolves the keyv family'
 Assert-Has $r 'app-bundle' 'node_modules/cacheable-request' 'cacheable-request is matched on its own name'
+# The bash suite puts copies like this under $WORK, which its trap removes. This suite
+# has no trap, so each section cleans up after itself or the temp directory fills with
+# one abandoned bundle per run.
+Remove-Item -Recurse -Force $datedCopy -ErrorAction SilentlyContinue
 
 # A bundle whose only match is a cloud-metadata address is a bundled SDK, not a
 # finding: Claude, Postman and VS Code all tripped this on a real machine.
@@ -255,10 +277,20 @@ Write-Output ''
 Write-Output '== 8b. an unreadable repository is reported, not treated as clean'
 # A .git that git refuses. Without a probe the branch and commit loops yield
 # nothing and the check still counts as run, so the repository reads as clean.
+#
+# The broken .git is written here, not committed: git cannot track a path named `.git`
+# and refuses without saying so, so test-cases/broken-git/.git existed in exactly one
+# working copy and in no clone. This assertion passed locally and failed the first time
+# CI ran it, for the whole time it existed.
 if (Get-Command git -ErrorAction SilentlyContinue) {
-	$out = & pwsh -NoProfile -File $Radar -Json (Join-Path $Cases 'broken-git') 2>$null
+	$brokenGit = Join-Path ([System.IO.Path]::GetTempPath()) ('broken-git-' + [System.Guid]::NewGuid().ToString('N'))
+	$null = New-Item -ItemType Directory -Path $brokenGit -Force
+	Copy-Item (Join-Path $Cases 'broken-git/package.json') (Join-Path $brokenGit 'package.json')
+	Set-Content -LiteralPath (Join-Path $brokenGit '.git') -Value 'gitdir: ./nonexistent-gitdir'
+	$out = & pwsh -NoProfile -File $Radar -Json $brokenGit 2>$null
 	try { $r = ($out -join "`n") | ConvertFrom-Json } catch { $r = $null }
 	Assert-Has $r 'git-artefact' 'git refused to read this repository' 'a repository git cannot read is reported at MEDIUM'
+	Remove-Item -Recurse -Force $brokenGit -ErrorAction SilentlyContinue
 } else {
 	Write-Output '  SKIP  unreadable-repository check (git not installed)'
 }
@@ -497,8 +529,15 @@ Write-Output '== 14. PowerShell sources can be read by Windows PowerShell 5.1'
 # string carrying one ends early and the file will not parse. This suite runs on
 # 7.4, which defaults to UTF-8 and cannot see the fault by executing the script, so
 # assert on the bytes.
-foreach ($psName in @('radar.ps1', 'tests/run-tests.ps1')) {
-	$psPath = Join-Path $Root $psName
+#
+# Every .ps1 in the repository is checked, found rather than listed: the hand-written
+# list this replaced would have missed get.ps1, and misses the next one too.
+$psFiles = Get-ChildItem -LiteralPath $Root -Recurse -Filter '*.ps1' -File |
+	Where-Object { $_.FullName -notlike (Join-Path $Cases '*') } |
+	Sort-Object FullName
+foreach ($psFile in $psFiles) {
+	$psPath = $psFile.FullName
+	$psName = $psPath.Substring($Root.Length).TrimStart([char]'/', [char]'\')
 	$psBytes = [System.IO.File]::ReadAllBytes($psPath)
 	$psNonAscii = $false
 	foreach ($b in $psBytes) { if ($b -gt 127) { $psNonAscii = $true; break } }
@@ -511,6 +550,235 @@ foreach ($psName in @('radar.ps1', 'tests/run-tests.ps1')) {
 			'no BOM: Windows PowerShell 5.1 reads this as ANSI and the parse fails'
 	}
 }
+
+Write-Output ''
+Write-Output '== 15. engine age'
+# An old engine reports clean because its checks predate the wave, so the age of the
+# tool is part of the result. No network and no file dates are involved: the age comes
+# from released_epoch in the manifest.
+#
+# The merged list is stripped for the same reason as section 11 — a developer who has
+# run -Update would otherwise carry a stale packages-merged.meta into these counts.
+$ageDir = Join-Path ([System.IO.Path]::GetTempPath()) ('iocs-age-' + [System.Guid]::NewGuid().ToString('N'))
+Copy-Item -Recurse (Join-Path $Root 'iocs') $ageDir
+Remove-Item -Force (Join-Path $ageDir 'packages-merged.txt'), (Join-Path $ageDir 'packages-merged.meta') -ErrorAction SilentlyContinue
+$manifestSource = Get-Content -LiteralPath (Join-Path $Root 'iocs/manifest.txt')
+$nowEpoch = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+function Set-ReleaseAge {
+	param([int]$Days)
+	$stamp = $nowEpoch - ($Days * 86400)
+	$lines = $manifestSource | ForEach-Object {
+		if ($_ -match '^released_epoch\|') { "released_epoch|$stamp" } else { $_ }
+	}
+	Set-Content -LiteralPath (Join-Path $ageDir 'manifest.txt') -Value $lines
+}
+$env:HULUD_IOC_DIR = $ageDir
+$env:HULUD_MAX_ENGINE_AGE_DAYS = '30'
+
+Set-ReleaseAge 40
+$r = Invoke-Scan (Join-Path $Cases 'clean-project')
+Assert-Has $r 'engine-age' '40 days ago' 'a release 40 days old is reported'
+Assert-Count $r 'medium' 0 '40 days stays at INFO, below the -FailOn MEDIUM gate'
+
+# Three times the threshold escalates. MEDIUM is the documented CI gate, so it must
+# take a quarter of a year to arrive, not a month.
+Set-ReleaseAge 100
+$r = Invoke-Scan (Join-Path $Cases 'clean-project')
+Assert-Has $r 'engine-age' '100 days ago' 'a release 100 days old is reported'
+Assert-Count $r 'medium' 1 '100 days escalates to MEDIUM'
+
+# A current release says nothing at all.
+Set-ReleaseAge 0
+$r = Invoke-Scan (Join-Path $Cases 'clean-project')
+if ($r.findings | Where-Object { $_.check -eq 'engine-age' }) {
+	Bad 'a current release produces no engine-age finding' 'still reported'
+} else {
+	Ok 'a current release produces no engine-age finding'
+}
+
+# The threshold is configurable, and 5 days is silent at the default 30.
+Set-ReleaseAge 5
+$env:HULUD_MAX_ENGINE_AGE_DAYS = '4'
+$r = Invoke-Scan (Join-Path $Cases 'clean-project')
+Assert-Has $r 'engine-age' '5 days ago' 'HULUD_MAX_ENGINE_AGE_DAYS overrides the threshold'
+$env:HULUD_MAX_ENGINE_AGE_DAYS = '30'
+
+# -HostOnly is exactly the run a developer does on a laptop carrying an old checkout,
+# so the check cannot hang off the project-scan branch. That mistake was already made
+# once, with the package-cache check.
+Set-ReleaseAge 40
+$out = & pwsh -NoProfile -File $Radar -HostOnly -Json 2>$null
+try { $hostAge = ($out -join "`n") | ConvertFrom-Json } catch { $hostAge = $null }
+Assert-Has $hostAge 'engine-age' '40 days ago' 'the age is reported in -HostOnly mode too'
+
+# An IoC set predating the key must not abort the run: the check is advisory.
+Set-Content -LiteralPath (Join-Path $ageDir 'manifest.txt') `
+	-Value ($manifestSource | Where-Object { $_ -notmatch '^released_epoch\|' })
+$r = Invoke-Scan (Join-Path $Cases 'clean-project')
+if ($null -ne $r -and -not ($r.findings | Where-Object { $_.check -eq 'engine-age' })) {
+	Ok 'a manifest with no released_epoch scans normally and says nothing'
+} else {
+	Bad 'a manifest with no released_epoch scans normally and says nothing'
+}
+Remove-Item Env:\HULUD_IOC_DIR
+$env:HULUD_MAX_ENGINE_AGE_DAYS = '36500'
+Remove-Item -Recurse -Force $ageDir -ErrorAction SilentlyContinue
+
+Write-Output ''
+Write-Output '== 16. release consistency'
+# Versions 1.8.3, 1.8.4 and 1.8.5 were released in the CHANGELOG and never tagged, so
+# releases/latest served 1.8.2 and every "get the newest" path handed out an engine
+# three fixes behind. The release workflow now refuses that, and these assertions fail
+# locally first, before the push.
+$shVersion = (Select-String -LiteralPath (Join-Path $Root 'radar.sh') -Pattern '^VERSION="(.*)"$' |
+	Select-Object -First 1).Matches[0].Groups[1].Value
+$psVersion = (Select-String -LiteralPath (Join-Path $Root 'radar.ps1') -Pattern "^\`$RadarVersion = '(.*)'$" |
+	Select-Object -First 1).Matches[0].Groups[1].Value
+if ($shVersion -and $shVersion -eq $psVersion) {
+	Ok "both engines report the same version ($shVersion)"
+} else {
+	Bad 'both engines report the same version' "radar.sh=$shVersion radar.ps1=$psVersion"
+}
+if (Select-String -LiteralPath (Join-Path $Root 'CHANGELOG.md') -Pattern "^## \[$([regex]::Escape($shVersion))\]" -Quiet) {
+	Ok "CHANGELOG.md has an entry for $shVersion"
+} else {
+	Bad "CHANGELOG.md has an entry for $shVersion" "no '## [$shVersion]' heading"
+}
+$relEpoch = Select-String -LiteralPath (Join-Path $Root 'iocs/manifest.txt') -Pattern '^released_epoch\|([0-9]+)$' |
+	Select-Object -First 1
+if ($relEpoch -and [long]$relEpoch.Matches[0].Groups[1].Value -le $nowEpoch) {
+	Ok 'iocs/manifest.txt carries a released_epoch that is not in the future'
+} else {
+	Bad 'iocs/manifest.txt carries a released_epoch that is not in the future'
+}
+# get.ps1 is fetched by strangers and piped straight into iex. A parse error there is
+# a dead front door, and it cannot be caught by running the happy path.
+$getPs1 = Join-Path $Root 'get.ps1'
+$parseErrors = $null
+$getAst = [System.Management.Automation.Language.Parser]::ParseFile($getPs1, [ref]$null, [ref]$parseErrors)
+if ($parseErrors -and $parseErrors.Count -gt 0) {
+	Bad 'get.ps1 parses' ($parseErrors[0].Message)
+} else {
+	Ok 'get.ps1 parses'
+}
+# No top-level param() block: a declared parameter would swallow -HostChecks instead
+# of forwarding it to radar.ps1. Asserted through the AST rather than a regex, which
+# cannot tell a script's own param block from a function's.
+if ($getAst -and $getAst.ParamBlock) {
+	Bad 'get.ps1 forwards arguments through $args' 'it declares a top-level param() block, which binds pass-through arguments instead of forwarding them'
+} else {
+	Ok 'get.ps1 forwards arguments through $args'
+}
+
+Write-Output ''
+Write-Output '== 16b. every fixture exists in a fresh clone'
+# Three times now, the suite in a working copy has been stronger than the suite in a
+# clone. A global ~/.gitignore listing node_modules dropped six fixtures; git cannot
+# track a path named `.git` and refuses in silence, which hid the broken-git fixture;
+# and git stores no mtime, which is why section 5e sets its own date. The first two are
+# invisible until someone runs the suite somewhere else - which, before 1.9.0, nothing
+# did.
+#
+# safe.directory is passed because this assertion has to work exactly where it matters
+# most: in CI, where the job runs as root over a checkout owned by another uid, git
+# refuses with "detected dubious ownership" and the section would skip itself - leaving
+# the check that catches untracked fixtures switched off in the only environment that
+# ever has a fresh clone.
+if ((Get-Command git -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath (Join-Path $Root '.git'))) {
+	Push-Location $Root
+	$trackedFixtures = @(& git -c 'safe.directory=*' ls-files test-cases)
+	Pop-Location
+	$onDisk = @(Get-ChildItem -LiteralPath $Cases -Recurse -File -Force |
+		ForEach-Object { $_.FullName.Substring($Root.Length + 1).Replace('\\', '/') })
+	$untracked = @($onDisk | Where-Object { $trackedFixtures -notcontains $_ })
+	if ($untracked.Count -gt 0) {
+		Bad 'every file under test-cases/ is tracked' "a clone would not have $($untracked.Count): $(($untracked | Select-Object -First 3) -join ' ')"
+	} else {
+		Ok "every file under test-cases/ is tracked ($($trackedFixtures.Count) files)"
+	}
+	foreach ($fixture in @('clean-project', 'infected-2026-08', 'infected-legacy', 'folderopen-label',
+			'lockfile-variants', 'lockfile-variants/pnpm', 'lockfile-variants/npm-minified-v1',
+			'lockfile-variants/npm-minified-v3', 'app-bundles/infected', 'app-bundles/clean',
+			'app-bundles/dated', 'app-bundles/sdk-noise', 'false-positives', 'npm-cache',
+			'broken-git/package.json', 'fake-ps.sh')) {
+		if (Test-Path -LiteralPath (Join-Path $Cases $fixture)) {
+			Ok "fixture $fixture is present"
+		} else {
+			Bad "fixture $fixture is present" 'missing from this checkout'
+		}
+	}
+} else {
+	Write-Output '  SKIP  fixture tracking (not a git checkout, or git not installed)'
+}
+
+Write-Output ''
+Write-Output '== 17. the bootstrap installs and runs a release'
+# The front door for anyone who has not cloned the repository. HULUD_ASSET_DIR takes
+# the archive from disk instead of the network, so download, checksum, unpack and run
+# are all exercised offline. Without a test hook the only proof would be a real
+# release, which is the wrong place to discover a broken bootstrap.
+$bootV = '9.9.9'
+$bootBase = "shai-hulud-radar-$bootV"
+$bootRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('boot-' + [System.Guid]::NewGuid().ToString('N'))
+$bootStage = Join-Path $bootRoot $bootBase
+$bootAssets = Join-Path $bootRoot 'assets'
+$bootCache = Join-Path $bootRoot 'cache'
+$null = New-Item -ItemType Directory -Path $bootStage -Force
+$null = New-Item -ItemType Directory -Path $bootAssets -Force
+foreach ($f in @('radar.sh', 'radar.ps1', 'get.sh', 'get.ps1')) {
+	Copy-Item (Join-Path $Root $f) (Join-Path $bootStage $f)
+}
+Copy-Item -Recurse (Join-Path $Root 'iocs') (Join-Path $bootStage 'iocs')
+Remove-Item -Force (Join-Path $bootStage 'iocs/packages-merged.txt'), (Join-Path $bootStage 'iocs/packages-merged.meta') -ErrorAction SilentlyContinue
+$bootZip = Join-Path $bootAssets "$bootBase.zip"
+Compress-Archive -Path $bootStage -DestinationPath $bootZip
+Set-Content -LiteralPath "$bootZip.sha256" -Value ((Get-FileHash -LiteralPath $bootZip -Algorithm SHA256).Hash + "  $bootBase.zip")
+
+$env:HULUD_ASSET_DIR = $bootAssets
+$env:HULUD_VERSION = $bootV
+$env:HULUD_CACHE = $bootCache
+$env:HULUD_NO_UPDATE = '1'
+$bootOut = & pwsh -NoProfile -File $getPs1 -Version 2>$null
+if (($bootOut -join "`n") -match [regex]::Escape("radar.ps1 $psVersion")) {
+	Ok 'get.ps1 verifies, unpacks and runs the archive'
+} else {
+	Bad 'get.ps1 verifies, unpacks and runs the archive' ($bootOut -join ' / ')
+}
+
+# stdout is the report and nothing else, or a caller piping -Json into a parser breaks
+# on the bootstrap's own chatter.
+$bootOut = & pwsh -NoProfile -File $getPs1 -Json -NoGit (Join-Path $Cases 'clean-project') 2>$null
+try { $bootReport = ($bootOut -join "`n") | ConvertFrom-Json } catch { $bootReport = $null }
+if ($null -ne $bootReport -and $bootReport.tool -eq 'shai-hulud-radar') {
+	Ok 'the bootstrap keeps its own output off stdout'
+} else {
+	Bad 'the bootstrap keeps its own output off stdout' (($bootOut | Select-Object -First 2) -join ' / ')
+}
+
+# Findings must still exit 1 through the bootstrap: exit 1 means findings, and a
+# wrapper that swallows it turns a CI gate into decoration.
+& pwsh -NoProfile -File $getPs1 -Json -NoGit (Join-Path $Cases 'infected-2026-08') > $null 2>&1
+if ($LASTEXITCODE -eq 1) {
+	Ok "the engine's exit code survives the bootstrap"
+} else {
+	Bad "the engine's exit code survives the bootstrap" "expected 1, got $LASTEXITCODE"
+}
+
+# A tampered archive must never reach the cache. This is the assertion that makes the
+# one-liner defensible at all.
+Set-Content -LiteralPath "$bootZip.sha256" -Value ('0000000000000000000000000000000000000000000000000000000000000000' + "  $bootBase.zip")
+$env:HULUD_CACHE = Join-Path $bootRoot 'cache2'
+$bootErr = & pwsh -NoProfile -File $getPs1 -Version 2>&1
+$bootRc = $LASTEXITCODE
+if ($bootRc -eq 3 -and (($bootErr -join "`n") -match 'checksum mismatch') -and -not (Test-Path -LiteralPath (Join-Path $env:HULUD_CACHE $bootV))) {
+	Ok 'a checksum mismatch stops the bootstrap and leaves nothing cached'
+} else {
+	Bad 'a checksum mismatch stops the bootstrap and leaves nothing cached' "rc=$bootRc $(($bootErr | Select-Object -First 2) -join ' / ')"
+}
+foreach ($v in @('HULUD_ASSET_DIR', 'HULUD_VERSION', 'HULUD_CACHE', 'HULUD_NO_UPDATE')) {
+	Remove-Item "Env:\$v" -ErrorAction SilentlyContinue
+}
+Remove-Item -Recurse -Force $bootRoot -ErrorAction SilentlyContinue
 
 Write-Output ''
 Write-Output '----------------------------------------'

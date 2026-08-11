@@ -87,7 +87,7 @@ param(
 $ErrorActionPreference = 'Continue'
 $ProgressPreference = 'SilentlyContinue'
 
-$RadarVersion = '1.8.5'
+$RadarVersion = '1.9.0'
 $SelfDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $IocDir = if ($env:HULUD_IOC_DIR) { $env:HULUD_IOC_DIR } else { Join-Path $SelfDir 'iocs' }
 $GitSince = if ($env:HULUD_GIT_SINCE) { $env:HULUD_GIT_SINCE } else { '2026-07-01' }
@@ -196,6 +196,12 @@ $CampaignEpoch = $null
 if ($IocManifest.ContainsKey('first_seen_epoch')) {
 	$parsed = 0
 	if ([long]::TryParse($IocManifest['first_seen_epoch'], [ref]$parsed)) { $CampaignEpoch = $parsed }
+}
+# The day this release was cut, used by Test-EngineAge.
+$ReleaseEpoch = $null
+if ($IocManifest.ContainsKey('released_epoch')) {
+	$parsed = 0
+	if ([long]::TryParse($IocManifest['released_epoch'], [ref]$parsed)) { $ReleaseEpoch = $parsed }
 }
 
 if ($Version) {
@@ -316,6 +322,9 @@ if ($Update) {
 
 $MetaFile = Join-Path $IocDir 'packages-merged.meta'
 $MaxIocAgeDays = if ($env:HULUD_MAX_IOC_AGE_DAYS) { [int]$env:HULUD_MAX_IOC_AGE_DAYS } else { 7 }
+# Age at which this copy of the tool starts reporting itself as old, and at 3x it,
+# as stale enough to fail a -FailOn MEDIUM gate. See Test-EngineAge.
+$MaxEngineAgeDays = if ($env:HULUD_MAX_ENGINE_AGE_DAYS) { [int]$env:HULUD_MAX_ENGINE_AGE_DAYS } else { 30 }
 $PackageListSource = 'packages-merged.txt'
 $PackageListAgeDays = $null
 
@@ -1548,6 +1557,44 @@ function Test-HostPosture {
 }
 
 # ---------------------------------------------------------------------------
+# Check 11 — the age of this copy of the scanner
+#
+# The campaign republishes continuously and the checks change with each wave, so a
+# scanner one wave behind reports clean and is worse than no scanner: it produces a
+# clean result someone believes. The tool deliberately does not update itself — a
+# scanner that rewrites its own executable code is the behaviour checks 1 and 4
+# report, and reaching the network on every run would break both the "network only
+# on -Update and -Verify" property and any -FailOn gate. So it says so instead.
+#
+# No network, no filesystem dates: the age comes from released_epoch in the IoC
+# manifest, which makes this work air-gapped and identically in every install
+# method. Runs in every mode, including -HostOnly.
+# ---------------------------------------------------------------------------
+
+function Test-EngineAge {
+	# An IoC set from before this key existed, or a hand-edited one, must not abort
+	# the run — the whole check is advisory.
+	if ($null -eq $ReleaseEpoch) { return }
+	$script:ChecksRun++
+
+	$now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+	if ($now -le $ReleaseEpoch) { return }
+
+	$days = [int](($now - $ReleaseEpoch) / 86400)
+	if ($days -le $MaxEngineAgeDays) { return }
+
+	# INFO first, MEDIUM at three times the threshold. MEDIUM is deliberate but
+	# delayed: -FailOn MEDIUM is a documented CI gate, and unlike ioc-freshness this
+	# cannot be cleared by -Update — only by fetching a new release — so a pinned
+	# pipeline gets three months of visible warning before it goes red.
+	$sev = if ($days -gt ($MaxEngineAgeDays * 3)) { 'MEDIUM' } else { 'INFO' }
+	$released = [DateTimeOffset]::FromUnixTimeSeconds($ReleaseEpoch).ToString('yyyy-MM-dd')
+
+	Add-Finding $sev 'engine-age' (Get-NormalisedPath (Join-Path $SelfDir 'radar.ps1')) `
+		"this copy is $RadarVersion, released $released, $days days ago — the worm republishes continuously and the checks change with it, so a clean result from an old engine proves little; fetch the current release (see 'Get it and run it' in README.md)"
+}
+
+# ---------------------------------------------------------------------------
 # Reporting
 # ---------------------------------------------------------------------------
 
@@ -1638,6 +1685,11 @@ if ($HostChecks -or $HostOnly) {
 	Start-Phase 'host-posture'; Test-HostPosture
 	Stop-Phase
 }
+
+# Unconditional: an old engine is an old engine in every mode, and -HostOnly is
+# exactly the run a developer does on a laptop carrying a checkout from last year.
+Start-Phase 'engine-age'; Test-EngineAge
+Stop-Phase
 
 $items = @(Get-UniqueFindings)
 $counts = [PSCustomObject]@{

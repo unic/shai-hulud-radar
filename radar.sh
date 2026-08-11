@@ -22,7 +22,7 @@
 
 set -uo pipefail
 
-VERSION="1.8.5"
+VERSION="1.9.0"
 
 # ---------------------------------------------------------------------------
 # Locate self and the IoC set
@@ -200,6 +200,9 @@ fi
 # Defined before the --update branch, which exits before the IoC-loading section.
 META_FILE="$IOC_DIR/packages-merged.meta"
 MAX_IOC_AGE_DAYS="${HULUD_MAX_IOC_AGE_DAYS:-7}"
+# Age at which this copy of the tool starts reporting itself as old, and at 3x it,
+# as stale enough to fail a --fail-on MEDIUM gate. See check_engine_age.
+MAX_ENGINE_AGE_DAYS="${HULUD_MAX_ENGINE_AGE_DAYS:-30}"
 
 WORK="$(mktemp -d 2>/dev/null || mktemp -d -t hulud)" || { echo "ERROR: cannot create a temp directory" >&2; exit 3; }
 trap 'rm -rf "$WORK"' EXIT INT TERM
@@ -477,6 +480,9 @@ cut -d'|' -f1 "$HASH_LIST" | tr 'A-Z' 'a-z' | sort > "$WORK/hash_keys.txt"
 
 # Campaign start, used to date-discriminate application bundles.
 CAMPAIGN_EPOCH="$(grep '^first_seen_epoch|' "$IOC_DIR/manifest.txt" 2>/dev/null | cut -d'|' -f2)"
+
+# The day this release was cut, used by check_engine_age.
+RELEASE_EPOCH="$(grep '^released_epoch|' "$IOC_DIR/manifest.txt" 2>/dev/null | cut -d'|' -f2)"
 
 # mtime_of FILE -> epoch seconds, or empty.
 #
@@ -1641,6 +1647,46 @@ check_host() {
 }
 
 # ---------------------------------------------------------------------------
+# Check 11 — the age of this copy of the scanner
+#
+# The campaign republishes continuously and the checks change with each wave, so a
+# scanner one wave behind reports clean and is worse than no scanner: it produces a
+# clean result someone believes. The tool deliberately does not update itself — a
+# scanner that rewrites its own executable code is the behaviour checks 1 and 4
+# report, and reaching the network on every run would break both the "network only
+# on --update and --verify" property and any --fail-on gate. So it says so instead.
+#
+# No network, no filesystem dates: the age comes from released_epoch in the IoC
+# manifest, which makes this work air-gapped and identically in every install
+# method. Runs in every mode, including --host-only.
+# ---------------------------------------------------------------------------
+
+check_engine_age() {
+	local now days sev
+	# An IoC set from before this key existed, or a hand-edited one, must not abort
+	# the run — the whole check is advisory.
+	case "${RELEASE_EPOCH:-}" in ''|*[!0-9]*) return 0 ;; esac
+	CHECKS_RUN=$((CHECKS_RUN + 1))
+
+	now="$(date -u +%s 2>/dev/null || echo 0)"
+	case "$now" in ''|*[!0-9]*|0) return 0 ;; esac
+	[ "$now" -gt "$RELEASE_EPOCH" ] || return 0
+
+	days=$(( (now - RELEASE_EPOCH) / 86400 ))
+	[ "$days" -gt "$MAX_ENGINE_AGE_DAYS" ] || return 0
+
+	# INFO first, MEDIUM at three times the threshold. MEDIUM is deliberate but
+	# delayed: --fail-on MEDIUM is a documented CI gate, and unlike ioc-freshness
+	# this cannot be cleared by --update — only by fetching a new release — so a
+	# pinned pipeline gets three months of visible warning before it goes red.
+	sev="INFO"
+	[ "$days" -gt $(( MAX_ENGINE_AGE_DAYS * 3 )) ] && sev="MEDIUM"
+
+	add_finding "$sev" "engine-age" "$SELF_DIR/radar.sh" \
+		"this copy is $VERSION, released $(fmt_date "$RELEASE_EPOCH"), ${days} days ago — the worm republishes continuously and the checks change with it, so a clean result from an old engine proves little; fetch the current release (see 'Get it and run it' in README.md)"
+}
+
+# ---------------------------------------------------------------------------
 # Reporting
 # ---------------------------------------------------------------------------
 
@@ -1804,6 +1850,10 @@ fi
 if [ "$DO_HOST" = 1 ]; then phase_begin "package-caches"; check_caches; fi
 
 if [ "$DO_HOST" = 1 ]; then phase_begin "host-posture"; check_host; fi
+
+# Unconditional: an old engine is an old engine in every mode, and --host-only is
+# exactly the run a developer does on a laptop carrying a checkout from last year.
+phase_begin "engine-age"; check_engine_age
 phase_end
 
 case "$OUTPUT" in

@@ -1,0 +1,378 @@
+# Cut a release: tag it, publish the archives, publish the scanner image.
+#
+# Why this is one workflow rather than two. Versions 1.8.3, 1.8.4 and 1.8.5 were
+# released in the CHANGELOG and never tagged, so `releases/latest` pointed at 1.8.2
+# for weeks and anything resolving "latest" — get.sh, `gh release`, the README —
+# handed out an engine three fixes behind. The obvious repair is a workflow that
+# tags on a version bump, but a tag pushed with the built-in GITHUB_TOKEN does not
+# trigger another workflow run, so a separate tag-triggered publisher would never
+# fire. Tagging and publishing therefore happen in the same run.
+#
+# It also earns its keep on every other push: the test suite step below is this
+# repository's only CI on main.
+#
+# No personal access token is needed: the built-in GITHUB_TOKEN can write packages
+# and push a tag once `permissions` declares it. That is the reason this exists as a
+# workflow rather than as a documented `docker push` — pushing from a laptop needs a
+# PAT with write:packages, which is one more secret to hold and rotate.
+#
+# The image tag follows the tool version rather than `latest`, so a deployed CronJob
+# pins to a known scanner and a fix is a deliberate manifest change. The `latest`
+# tag is published too, for convenience, but deploy/k8s-cronjob.yaml deliberately
+# does not use it.
+
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+  # Pull requests run the validations and the shell suite, and nothing else. Without
+  # this, a branch gets no CI at all and the merge to main is the first time anything
+  # is checked — which is how three untagged releases happened in a row. The release
+  # path is gated on the event and the ref, not only on whether a release exists, so a
+  # pull request can never tag or publish.
+  pull_request:
+    branches:
+      - main
+  # Re-run the release path by hand. There is no tag input: VERSION in radar.sh is
+  # the single source of truth, and a dispatch that could disagree with it is how a
+  # placeholder tag reaches a registry.
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    # An explicit ceiling, because the first run of this workflow hung and was
+    # cancelled at fifteen minutes with no step-level failure recorded, which is
+    # about the least diagnosable outcome available. A hang should fail, and say so.
+    timeout-minutes: 45
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          # Tags are needed to tell an already-released version from a new one, and
+          # the default shallow fetch brings none.
+          fetch-depth: 0
+
+      - name: Derive and validate the version
+        id: version
+        run: |
+          set -euo pipefail
+          # The version must be the same everywhere, or a finding cannot be traced
+          # back to the engine that produced it.
+          file_version="$(sed -n 's/^VERSION="\(.*\)"$/\1/p' radar.sh | head -1)"
+          ps_version="$(sed -n "s/^\$RadarVersion = '\(.*\)'$/\1/p" radar.ps1 | head -1)"
+          if [ -z "$file_version" ]; then
+            echo "::error::cannot read VERSION from radar.sh"
+            exit 1
+          fi
+          if [ "$file_version" != "$ps_version" ]; then
+            echo "::error::radar.sh says $file_version but radar.ps1 says $ps_version — the engines must agree before a release is cut"
+            exit 1
+          fi
+          # The version becomes a git tag and an image reference, so constrain it
+          # rather than trusting whatever arrived.
+          case "$file_version" in
+            ''|*[!0-9A-Za-z._-]*)
+              echo "::error::refusing version '$file_version': only letters, digits, dot, underscore and hyphen are allowed"
+              exit 1 ;;
+          esac
+          echo "version=$file_version" >> "$GITHUB_OUTPUT"
+          echo "tag=v$file_version" >> "$GITHUB_OUTPUT"
+          echo "Version under consideration: $file_version"
+
+      - name: Require a CHANGELOG entry
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          # A release with no CHANGELOG section has no release notes and no stated
+          # reason for existing. Refuse it here rather than write empty notes.
+          if ! grep -q "^## \[$VERSION\]" CHANGELOG.md; then
+            echo "::error::CHANGELOG.md has no '## [$VERSION]' section — write the entry before releasing"
+            exit 1
+          fi
+          # released_epoch is checked after the release gate, not here: it goes stale
+          # by design between releases, and an ordinary commit three weeks after the
+          # last release must not fail CI for it.
+          epoch="$(sed -n 's/^released_epoch|\([0-9]*\)$/\1/p' iocs/manifest.txt | head -1)"
+          if [ -z "$epoch" ]; then
+            echo "::error::iocs/manifest.txt has no numeric released_epoch"
+            exit 1
+          fi
+
+      - name: Run the shell suite
+        # Runs on every push to main, released or not: this is the repository's CI.
+        # An engine that fails its own suite must never reach a registry, least of
+        # all one a CronJob pulls unattended.
+        run: |
+          docker run --rm -v "$PWD:/w" -w /w bash:5.2 sh -c \
+            'apk add -q git curl 2>/dev/null; bash tests/run-tests.sh'
+
+      - name: Decide whether a release is due
+        id: gate
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Never release from anything but main. A pull request reaches this step with
+          # no release for its version, and without this guard it would tag and publish
+          # from a branch.
+          if [ "${GITHUB_EVENT_NAME:-}" = 'pull_request' ] || \
+             { [ "${GITHUB_EVENT_NAME:-}" = 'push' ] && [ "${GITHUB_REF:-}" != 'refs/heads/main' ]; }; then
+            echo "release=false" >> "$GITHUB_OUTPUT"
+            echo "not a release run (event=${GITHUB_EVENT_NAME:-?}, ref=${GITHUB_REF:-?}) — the validations and the shell suite above are the whole job."
+          # Gate on the Release, not on the tag. A tag that exists without a Release
+          # is a half-finished run, and the next push should finish it rather than
+          # skip it for ever.
+          elif gh release view "$TAG" >/dev/null 2>&1; then
+            echo "release=false" >> "$GITHUB_OUTPUT"
+            echo "$TAG is already released — nothing to do beyond the suite above."
+          else
+            echo "release=true" >> "$GITHUB_OUTPUT"
+            echo "$TAG has no release yet — cutting one."
+          fi
+
+      - name: Require a fresh released_epoch
+        if: steps.gate.outputs.release == 'true'
+        run: |
+          set -euo pipefail
+          # released_epoch drives the engine-age finding on every user's machine. It is
+          # edited by hand with VERSION, so the failure mode is forgetting it and
+          # shipping the previous release's date, which would tell every user their
+          # current copy is already stale. Catch that here, where it costs a re-push.
+          epoch="$(sed -n 's/^released_epoch|\([0-9]*\)$/\1/p' iocs/manifest.txt | head -1)"
+          now="$(date -u +%s)"
+          if [ "$epoch" -gt "$now" ]; then
+            echo "::error::released_epoch is in the future ($epoch) — set it to the release day"
+            exit 1
+          fi
+          age_days=$(( (now - epoch) / 86400 ))
+          if [ "$age_days" -gt 7 ]; then
+            echo "::error::released_epoch is $age_days days old — bump it to the release day before releasing, or every user's engine-age finding starts from the wrong date"
+            exit 1
+          fi
+          echo "released_epoch is $age_days day(s) old"
+
+      - name: Run the PowerShell suite
+        if: steps.gate.outputs.release == 'true'
+        # Only on the release path: this builds its own image, because Microsoft
+        # publishes no linux/arm64 PowerShell image and the suite needs both
+        # interpreters in one place for the parity checks.
+        run: |
+          docker build -q -f tests/Dockerfile.pwsh -t hulud-radar-pwsh .
+          docker run --rm -v "$PWD:/w" -w /w hulud-radar-pwsh
+
+      - name: Tag the release
+        if: steps.gate.outputs.release == 'true'
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            echo "$TAG already exists locally — reusing it."
+          else
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git tag -a "$TAG" -m "Shai-Hulud Radar $VERSION"
+            git push origin "$TAG"
+          fi
+
+      - name: Build the release archives
+        if: steps.gate.outputs.release == 'true'
+        id: assets
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          base="shai-hulud-radar-$VERSION"
+          # Deliberately not the whole repository. tests/ and test-cases/ carry
+          # inert fixtures named after the payload — math_init.js, setup.mjs,
+          # bun_environment.js — and a published archive containing them would trip
+          # the downloader's own scanner and EDR. What ships is the runtime set
+          # deploy/Dockerfile already uses, plus the bootstrap and the docs.
+          #
+          # Both formats, because Windows PowerShell 5.1 Expand-Archive cannot read
+          # a gzipped tar and get.ps1 has no other unpacker to reach for.
+          for fmt in tar.gz zip; do
+            git archive --format="$fmt" --prefix="$base/" -o "dist/$base.$fmt" "$TAG" \
+              radar.sh radar.ps1 get.sh get.ps1 iocs ci deploy \
+              README.md CHANGELOG.md LICENSE .hulud-radar-ignore
+          done
+          cd dist
+          for f in "$base".tar.gz "$base".zip; do
+            sha256sum "$f" > "$f.sha256"
+          done
+          ls -l
+          # get.sh is fetched over raw.githubusercontent.com from an unpinned branch,
+          # which is the one thing about the one-liner a reader cannot verify from
+          # the URL. Publishing its checksum per release gives them something to
+          # compare against, and keeps the README free of a hash that rots.
+          echo "get_sh_sha256=$(sha256sum ../get.sh | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - name: Publish the GitHub release
+        if: steps.gate.outputs.release == 'true'
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION: ${{ steps.version.outputs.version }}
+          GET_SH_SHA: ${{ steps.assets.outputs.get_sh_sha256 }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # The notes are this version's CHANGELOG section verbatim. The entries
+          # explain why a fix mattered, which is exactly what a release note should
+          # say, so there is nothing to add by hand.
+          awk -v v="$VERSION" '
+            $0 ~ "^## \\[" v "\\]" { inside = 1; next }
+            inside && /^## \[/ { exit }
+            inside { print }
+          ' CHANGELOG.md > dist/notes.md
+          {
+            echo
+            echo '### Verifying the one-liner'
+            echo
+            echo 'SHA-256 of `get.sh` in this release:'
+            echo
+            echo '```'
+            echo "$GET_SH_SHA  get.sh"
+            echo '```'
+          } >> dist/notes.md
+          gh release create "$TAG" \
+            --title "Shai-Hulud Radar $VERSION" \
+            --notes-file dist/notes.md \
+            dist/shai-hulud-radar-"$VERSION".tar.gz \
+            dist/shai-hulud-radar-"$VERSION".tar.gz.sha256 \
+            dist/shai-hulud-radar-"$VERSION".zip \
+            dist/shai-hulud-radar-"$VERSION".zip.sha256
+
+      - name: Log in to GitHub Container Registry
+        if: steps.gate.outputs.release == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up QEMU
+        if: steps.gate.outputs.release == 'true'
+        # Required for the arm64 build. Without it, buildx has no emulator for a
+        # foreign architecture and the build hangs rather than failing: the first run
+        # of this workflow was cancelled at fifteen minutes with no step-level error.
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: Set up Buildx
+        if: steps.gate.outputs.release == 'true'
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push
+        if: steps.gate.outputs.release == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile
+          push: true
+          # linux/arm64 matters: Apple Silicon developers and Graviton nodes both
+          # need it, and Microsoft's own PowerShell image not shipping arm64 is why
+          # tests/Dockerfile.pwsh exists.
+          platforms: linux/amd64,linux/arm64
+          tags: |
+            ghcr.io/${{ github.repository }}:${{ steps.version.outputs.version }}
+            ghcr.io/${{ github.repository }}:latest
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.version.outputs.version }}
+            org.opencontainers.image.description=Shai-Hulud npm worm scanner
+            org.opencontainers.image.licenses=MIT
+
+      - name: Verify the published image reports the expected version
+        if: steps.gate.outputs.release == 'true'
+        env:
+          IMAGE_REF: ghcr.io/${{ github.repository }}:${{ steps.version.outputs.version }}
+          EXPECTED: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          # Publishing without checking is how a placeholder tag survives in a
+          # manifest for a week.
+          got="$(docker run --rm --entrypoint /opt/radar/radar.sh "$IMAGE_REF" --version | head -1)"
+          echo "image reports: $got"
+          case "$got" in
+            *"$EXPECTED"*) echo 'version matches' ;;
+            *) echo "::error::image reports '$got', expected $EXPECTED"; exit 1 ;;
+          esac
+          # The image must carry the seed list and nothing else. The first image
+          # pushed by hand shipped the pusher's own packages-merged.txt, because
+          # `COPY iocs` takes whatever is in the build context and there was no
+          # .dockerignore — which baked in a .meta claiming a refresh the user never
+          # performed. A runner's fresh clone cannot reproduce that, so assert on the
+          # result rather than trusting the context to stay clean.
+          mkdir -p empty-scan
+          list="$(docker run --rm -v "$PWD/empty-scan:/scan:ro" "$IMAGE_REF" --quiet --no-colour /scan | grep '^packages:')"
+          echo "$list"
+          case "$list" in
+            *'seed only'*) echo 'the image ships the seed list, with no local state baked in' ;;
+            *) echo "::error::the image carries a merged package list: $list — check .dockerignore"; exit 1 ;;
+          esac
+
+      - name: Verify the one-liner resolves this release
+        if: steps.gate.outputs.release == 'true'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          # The bootstrap is the front door for anyone who has not cloned the
+          # repository, and it resolves "latest" from the API. Prove it lands on the
+          # release just published rather than the one before it.
+          #
+          # Retried, because the releases/latest endpoint can serve a cached answer
+          # for a few seconds after the release is created. Three attempts, then a
+          # hard failure — a flaky assertion that passes on retry is still worth
+          # more than one that never runs.
+          got=''
+          for attempt in 1 2 3; do
+            got="$(sh get.sh --version 2>/dev/null | head -1)"
+            echo "attempt $attempt, bootstrap reports: $got"
+            case "$got" in *"$VERSION"*) break ;; esac
+            sleep 10
+          done
+          case "$got" in
+            *"$VERSION"*) echo 'the one-liner resolves the new release' ;;
+            *) echo "::error::get.sh reports '$got', expected $VERSION"; exit 1 ;;
+          esac
+
+      - name: Summarise
+        if: steps.gate.outputs.release == 'true'
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION: ${{ steps.version.outputs.version }}
+          IMAGE_REF: ghcr.io/${{ github.repository }}:${{ steps.version.outputs.version }}
+          REPO: ${{ github.repository }}
+          SERVER: ${{ github.server_url }}
+        run: |
+          {
+            echo "### Released $TAG"
+            echo
+            echo "- $SERVER/$REPO/releases/tag/$TAG"
+            echo "- \`$IMAGE_REF\`"
+            echo
+            echo "Pin \`deploy/k8s-cronjob.yaml\` to this tag."
+            echo
+            echo "If the GHCR package is still private, an anonymous \`docker pull\`"
+            echo "returns 403 and the namespace needs a pull secret. The package"
+            echo "visibility is a separate setting from the repository's:"
+            echo
+            echo '```bash'
+            echo "kubectl -n security create secret docker-registry ghcr \\"
+            echo "  --docker-server=ghcr.io --docker-username=\$GITHUB_USER --docker-password=\$PAT"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

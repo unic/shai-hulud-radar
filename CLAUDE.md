@@ -9,10 +9,17 @@ over one plain-text IoC set. No build step, no package manager, no dependencies 
 `pnpm`, `npm` and `node` are irrelevant here.
 
 ```
+get.sh   (POSIX sh)  ─┐   fetch + verify + cache the newest release, then exec
+get.ps1  (PS 5.1+)   ─┘                    │
+                                           ▼
 radar.sh   (bash 3.2+, POSIX utils)  ─┐
                                       ├─► iocs/*.txt  ──► text | --json | --sarif
 radar.ps1  (Windows PowerShell 5.1+) ─┘
 ```
+
+The two `get.*` scripts are a bootstrap, not an engine. They exist because
+`radar.sh` resolves `iocs/` from its own directory, so it cannot be piped into a
+shell, and because a clone is the copy people forget to update.
 
 ## Commands
 
@@ -30,6 +37,10 @@ docker run --rm -v "$PWD:/w" -w /w hulud-radar-pwsh  # run-tests.ps1, incl. pari
 
 # Inject a synthetic process list for the host-process check.
 HULUD_PS_COMMAND=test-cases/fake-ps.sh ./radar.sh --host-only --json
+
+# Exercise the bootstrap without a published release: HULUD_ASSET_DIR takes the
+# archive from disk, so download, checksum, unpack and exec all run offline.
+HULUD_ASSET_DIR=/tmp/assets HULUD_VERSION=9.9.9 HULUD_CACHE=/tmp/c sh get.sh --version
 
 ./radar.sh --update                # refresh iocs/packages-merged.txt
 ./radar.sh --verify keyv@6.0.0     # one version against OSV
@@ -66,7 +77,7 @@ a code change. A new *mechanism* needs a new check function in both engines.
 
 | File | Holds |
 | --- | --- |
-| `manifest.txt` | `ioc_set_version`, and `first_seen_epoch` used to date-discriminate app bundles |
+| `manifest.txt` | `ioc_set_version`, `first_seen_epoch` used to date-discriminate app bundles, and `released_epoch` — the release day of the *tool*, read by the `engine-age` check. It lives here because this is the one data file both engines already parse |
 | `files.txt` | Filenames and path suffixes; the `SUSPECT` tier is graded by content |
 | `hashes.txt`, `strings.txt`, `network.txt` | SHA-256s, content signatures, C2 addresses |
 | `packages.txt`, `packages-families.txt`, `go-modules.txt` | Exact versions, affected scopes, Go modules |
@@ -152,12 +163,25 @@ the last two fields.
   nested inside a worktree still reports, and
   `test-cases/infected-2026-08/.claude/worktrees/…/.cursor/rules/` holds that
   boundary.
-- **A global gitignore silently drops fixtures.** `node_modules` appears in
-  nearly every developer's `~/.gitignore`, and six `test-cases/` fixtures were
-  never committed because of it — a fresh clone ran a weaker suite than the
-  working copy for months. `.gitignore` now re-includes
-  `test-cases/**/node_modules/**`. After adding a fixture, check
-  `git status --short` lists it.
+- **A fixture that only exists in your working copy makes the suite lie.** Three
+  separate mechanisms, all found the hard way, all invisible until someone ran the
+  suite somewhere else:
+  1. **A global gitignore.** `node_modules` appears in nearly every developer's
+     `~/.gitignore`, and six `test-cases/` fixtures were never committed because of
+     it. `.gitignore` now re-includes `test-cases/**/node_modules/**`.
+  2. **git cannot track a path named `.git`,** and refuses without an error.
+     `test-cases/broken-git/.git` therefore existed in one working copy and in no
+     clone, so section 8b passed locally and failed the first time CI ran — for the
+     whole time the assertion existed. The test now writes that file into `$WORK`.
+  3. **git stores no mtime.** A checkout stamps every file with the checkout time, so
+     the "backdated" bundle in `app-bundles/dated` read as built today and section 5e
+     failed the same way. The test now copies the fixture and sets the date itself.
+     Anything date-dependent must set the date in the test.
+
+  Section 15b of `run-tests.sh` and 16b of `run-tests.ps1` now assert that every file
+  under `test-cases/` is tracked and that each named fixture exists, which is the only
+  cheap way to catch classes 1 and 2. After adding a fixture, check `git status
+  --short` lists it.
 - **Never report the act of scanning.** `ps ax | grep 'math_init|Math_Symbol'`
   matched a `ugrep` searching for those names and produced a CRITICAL on a clean
   machine. The check now requires an interpreter executing the file and excludes
@@ -192,6 +216,34 @@ the last two fields.
   so the hash test injects a fixture's own hash into a temporary IoC set.
 - **The root `.hulud-radar-ignore` stops the tool reporting itself.** Keep it. The
   suites point at individual fixture directories, so they are unaffected.
+- **A tag pushed with `GITHUB_TOKEN` triggers no workflow.** GitHub suppresses that
+  to prevent recursion, so a tag-triggered publisher can never fire from a
+  tag-creating workflow. That is why `release.yml` triggers on a push to `main` and
+  does everything in one run — validate, test, tag, publish, verify. The alternative
+  is a PAT, which is one more secret to hold and rotate. It also means the release
+  gate must test the *release*, not the tag: a tag with no release behind it is a
+  half-finished run, and the next push has to finish it rather than skip it for ever.
+- **A committed date is a time bomb in the test suite.** `released_epoch` only gets
+  older, so once the `engine-age` check escalates at 90 days, every
+  `assert_count medium 0` in both suites would fail on the calendar with no commit
+  behind it — and a suite that fails for reasons nobody caused is a suite people
+  learn to ignore. Both suites pin `HULUD_MAX_ENGINE_AGE_DAYS=36500` at the top and
+  set explicit values in the engine-age section. Any future check that reads a
+  committed date needs the same treatment.
+- **Release archives exclude `tests/` and `test-cases/`.** The fixtures are named
+  after the payload — `math_init.js`, `setup.mjs`, `bun_environment.js` — so an
+  archive carrying them would trip the downloader's own scanner and EDR. `git
+  archive` in `release.yml` lists the runtime set explicitly. Adding a file the
+  engines need at runtime means adding it to that list too, or the one-liner breaks
+  while the clone keeps working.
+- **`get.sh` is POSIX `sh`, never reads stdin, and writes only to stderr.** It runs
+  under dash, BusyBox ash and macOS `/bin/sh`, so a bashism reaches strangers as a
+  syntax error; stdin is the `curl` pipe, so a `read` would consume the script
+  itself and a prompt would hang; and stdout belongs to the report, so
+  `curl … | sh -s -- --json | jq .` breaks the moment a note lands there. Section 15
+  of `run-tests.sh` asserts all three. `get.ps1` mirrors it and stays **pure ASCII**
+  rather than carrying a BOM, because text fetched over HTTP and piped into `iex`
+  has no BOM to rely on.
 
 ## Writing tests here
 
@@ -213,11 +265,20 @@ the last two fields.
 
 ## Releasing a change
 
+A merge to `main` releases. `.github/workflows/release.yml` validates, runs the
+suites, tags, publishes the archives and the image, and checks that the one-liner
+resolves the new version. Do not tag by hand.
+
 1. Bump `VERSION` in `radar.sh:25` and `$RadarVersion` in `radar.ps1:90` together.
-2. Bump `ioc_set_version` in `iocs/manifest.txt` when the IoC set changes.
-3. Add a `CHANGELOG.md` entry — Keep a Changelog format, semver, and the existing
-   entries explain *why* a fix mattered, not only what changed.
-4. Run both suites across the images, not just one. Counts differ by environment
+2. Bump `released_epoch` in `iocs/manifest.txt` to the release day. The workflow
+   refuses a value over 7 days old, because a forgotten bump dates every user's copy
+   from the previous release and so reports the wrong `engine-age`.
+3. Bump `ioc_set_version` in `iocs/manifest.txt` when the IoC set changes.
+4. Add a `CHANGELOG.md` entry — Keep a Changelog format, semver, and the existing
+   entries explain *why* a fix mattered, not only what changed. The workflow refuses
+   a release with no `## [VERSION]` section, and both suites assert it too, so the
+   drift shows up locally first.
+5. Run both suites across the images, not just one. Counts differ by environment
    because assertions that need a missing tool skip rather than fail:
 
    ```bash
@@ -231,8 +292,11 @@ the last two fields.
    `debian:12-slim` earns its place: no `git`, no `curl`, no `ps`, which is how the
    `HULUD_PS_COMMAND` bug surfaced. `--network none` proves the OSV and feed paths
    degrade rather than fail.
-5. Update the verified-platforms table in `README.md` with the new counts. It has
+6. Update the verified-platforms table in `README.md` with the new counts. It has
    been stale twice.
+7. After the workflow finishes, run the one-liner from a machine with no clone and
+   confirm it reports the new version. The workflow asserts this too, but only for
+   `get.sh` on Linux.
 
 `README.md` documents every option, check identifier and limitation. Treat it as
 part of the deliverable: an option or check added without a README row is

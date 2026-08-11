@@ -10,20 +10,24 @@
 #
 # BEFORE THIS WILL APPLY
 #
-# 1. The image must exist. Nothing has been published to ghcr.io/unic/... by
-#    default, so this manifest fails with ImagePullBackOff until you build and push
-#    it. Copy ci/release-image.yml into .github/workflows/ and either push a `v*`
-#    tag or run the workflow by hand; it needs no personal access token, because a
-#    workflow's built-in GITHUB_TOKEN can write packages. Alternatively point the
-#    two `image:` fields at any registry you already run — an ACR, for instance.
+# 1. The image must exist. `.github/workflows/release.yml` publishes it as one step
+#    of cutting a release: bump VERSION in both engines, write the CHANGELOG entry,
+#    merge to main. It needs no personal access token, because a workflow's built-in
+#    GITHUB_TOKEN can write packages. Until a version has been published this
+#    manifest fails with ImagePullBackOff, because a tag that was never built does
+#    not exist. Alternatively point the two `image:` fields at any registry you
+#    already run — an ACR, for instance.
 #
 # 2. The tag is pinned deliberately. `latest` on a security scanner means a
 #    scheduled job silently changes behaviour, and a finding cannot be traced to
 #    the engine that produced it. Bump these two lines when you publish a version;
-#    the workflow refuses to publish unless the tag matches VERSION in radar.sh.
+#    the workflow refuses to publish unless both engines agree on the version.
 #
-# 3. A private repository yields a private image, so the namespace needs a pull
-#    secret and the pod spec needs to name it:
+# 3. The image is private, and cannot currently be made public. A GHCR package's
+#    visibility is separate from the repository's, and in the unic organisation that
+#    setting is disabled ("Setting is disabled by organization administrators"), so
+#    an anonymous pull returns 403 even though the repository is public. The pull
+#    secret below is mandatory rather than conditional, and the pod spec must name it:
 #
 #      kubectl -n security create secret docker-registry ghcr \
 #        --docker-server=ghcr.io --docker-username=USER --docker-password=PAT
