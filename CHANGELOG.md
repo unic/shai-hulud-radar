@@ -4,6 +4,47 @@ All notable changes to Shai-Hulud Radar are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.10.0] - 2026-08-11
+
+A hand-written `package.json` pinning `"keyv": "6.0.0"` scanned clean. That was found
+by testing the new one-liner against a throwaway project, and it is the worst answer a
+scanner can give: the version checks resolved dependencies from lockfiles and from
+what was on disk, and a manifest with neither contributed nothing but its own name.
+
+### Added
+
+- **Declared dependencies are now graded, where nothing resolves them.** For a
+  `package.json` with no lockfile and no `node_modules` beside it, the manifest is the
+  only evidence there is, so it is read — and graded below anything a lockfile earns,
+  because a declaration is intent rather than proof:
+
+  | In the manifest | Reported as |
+  | --- | --- |
+  | `"keyv": "6.0.0"`, on the compromised list | MEDIUM `compromised-version` |
+  | `"@onereach/sdk": "^2.0.0"`, an affected family | INFO `affected-family` |
+  | `"left-pad": "1.3.0"`, not on the list | nothing |
+
+  HIGH stays reserved for a version that is actually resolved. INFO for ranges is
+  deliberate: `^6.0.0` names no version, so the finding is a prompt to check rather
+  than a claim, and it sits below the documented `--fail-on MEDIUM` gate — nobody's
+  pipeline should turn red over a caret. `dependencies`, `devDependencies`,
+  `optionalDependencies` and `peerDependencies` are all read; `overrides` and
+  `resolutions` are not, because they modify a resolution rather than declare one.
+
+  A lockfile or an installed tree always wins, and a name already resolved from one is
+  skipped — otherwise a monorepo, where the root lockfile resolves a workspace
+  package's dependencies, would report the same package at HIGH and MEDIUM at once.
+
+  Both engines parse the manifest with the same structural character walk they use for
+  lockfiles, so a minified `package.json` reads identically to a pretty-printed one.
+  Asserted in both suites, including that shape and that a lockfile suppresses the
+  second grade.
+
+- **`assert_lacks` / `Assert-Lacks` in the suites.** "This check must not report *this*"
+  had no expression: `assert_absent` asks whether a check fired at all, and using it
+  where the check legitimately fires elsewhere in the same report produces a failure
+  that reads like a regression.
+
 ## [1.9.0] - 2026-08-10
 
 Versions 1.8.3, 1.8.4 and 1.8.5 were released in this file and never tagged. For

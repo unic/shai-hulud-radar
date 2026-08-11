@@ -1,0 +1,16 @@
+{
+  "name": "declared-only",
+  "version": "1.0.0",
+  "description": "A manifest with no lockfile and no node_modules: the only evidence is what it declares.",
+  "dependencies": {
+    "keyv": "6.0.0",
+    "@onereach/sdk": "^2.0.0",
+    "left-pad": "1.3.0"
+  },
+  "devDependencies": {
+    "flat-cache": "6.1.24"
+  },
+  "peerDependencies": {
+    "react": ">=18"
+  }
+}

@@ -282,8 +282,8 @@ Twenty-two check identifiers, each reporting `CRITICAL`, `HIGH`, `MEDIUM` or
 | `app-bundle` | CRITICAL–INFO | Electron `.asar` archives and installed application bundles: a packed payload, the dropper, worm content signatures in bundled code (HIGH and above only — a bundle holds the app's whole dependency tree), and affected package families shipped inside. A family hit in a bundle built before the campaign began is INFO, since it cannot carry a trojanised release |
 | `workflow` | CRITICAL–INFO | `codeql_analysis.yml` carrying worm indicators, `shai-hulud-workflow.yml`, `formatter_*.yml`, `SHA1HULUD` runners, workflows serialising the whole `secrets` context |
 | `signature` | CRITICAL–INFO | 28 content signatures: campaign markers, `npm-cache[.]com`, the Ethereum contract, the pinned Bun release, IMDS and Vault harvesting |
-| `compromised-version` | HIGH | Exact `name@version` matches from `package-lock.json`, `npm-shrinkwrap.json`, `pnpm-lock.yaml`, `yarn.lock` (v1 and Berry), `bun.lock`, `bun.lockb`, `go.mod` and `go.sum` — plus a `package.json`'s **own** top-level `name` and `version`, which catches a checkout of a compromised package's source. Dependency ranges declared in `package.json` are not a source: only a lockfile says what is actually installed. See [Limitations](#limitations). npm lockfiles are walked structurally, so minified ones resolve the same as pretty-printed ones |
-| `affected-family` | MEDIUM–INFO | Dependencies in a scope the worm republished, where the exact version is unconfirmed |
+| `compromised-version` | HIGH–MEDIUM | HIGH for a resolved version: `package-lock.json`, `npm-shrinkwrap.json`, `pnpm-lock.yaml`, `yarn.lock` (v1 and Berry), `bun.lock`, `bun.lockb`, `go.mod`, `go.sum`, and a `package.json`'s own top-level `name` and `version`. MEDIUM for a version only *declared* — an exact pin in a `package.json` with no lockfile and no `node_modules` beside it, where the pin is intent rather than evidence. npm lockfiles are walked structurally, so minified ones resolve the same as pretty-printed ones |
+| `affected-family` | MEDIUM–INFO | Dependencies in a scope the worm republished, where the exact version is unconfirmed. INFO when the version is a declared range such as `^6.0.0`, which cannot be resolved without a registry |
 | `git-artefact` | CRITICAL–HIGH | Worm branch names, and commits authored as `claude@users.noreply.github.com` with subject `chore: update config` |
 | `package-cache` | MEDIUM | A compromised tarball in the npm, pnpm, yarn or bun cache — proof a bad version was downloaded here at some point |
 | `host-runlock` | CRITICAL–HIGH | `/tmp/tmp.dpkg_14527.lock`, the lock the payload drops, and anything matching `tmp.dpkg_*.lock` |
@@ -801,12 +801,12 @@ Verified on:
 
 | Platform | Suite | Result |
 | --- | --- | --- |
-| bash 5.2 on Alpine, BusyBox userland, with `git` and `curl` added | `run-tests.sh` | 142/142 |
-| bash 5.2 on Alpine, as the image ships | `run-tests.sh` | 124/124 — no `git`, so the git and fixture-tracking assertions skip |
-| bash 3.2, the macOS system version | `run-tests.sh` | 124/124 |
-| bash 5.x on Debian 12 slim, GNU coreutils | `run-tests.sh` | 115/115 — no `git`, `curl` or `ps`, so those assertions skip |
-| bash 5.2 with `--network none` | `run-tests.sh` | 117/117 — the network assertions skip or assert the offline path |
-| PowerShell 7.4 on Ubuntu 22.04 arm64 | `run-tests.ps1` | 137/137, including engine parity |
+| bash 5.2 on Alpine, BusyBox userland, with `git` and `curl` added | `run-tests.sh` | 155/155 |
+| bash 5.2 on Alpine, as the image ships | `run-tests.sh` | 135/135 — no `git`, so the git and fixture-tracking assertions skip |
+| bash 3.2, the macOS system version | `run-tests.sh` | 135/135 |
+| bash 5.x on Debian 12 slim, GNU coreutils | `run-tests.sh` | 126/126 — no `git`, `curl` or `ps`, so those assertions skip |
+| bash 5.2 with `--network none` | `run-tests.sh` | 128/128 — the network assertions skip or assert the offline path |
+| PowerShell 7.4 on Ubuntu 22.04 arm64 | `run-tests.ps1` | 150/150, including engine parity |
 
 Windows PowerShell 5.1 is a supported target but is not in that list, because no
 image ships it. Both suites assert the one property that version needs and the
@@ -880,14 +880,17 @@ Stated plainly, because a security tool that oversells itself is worse than none
   committed seed holds the confirmed subset. `--update` closes most of the gap and
   the scanner reports when its list is stale, but a version published since the
   last refresh will not match. `--verify` settles individual cases.
-- **Version matching needs a lockfile or `node_modules`.** Dependencies are resolved
-  from lockfiles and from what is on disk; a `package.json` contributes only its own
-  `name` and `version`. So a project that pins `"keyv": "6.0.0"` in `dependencies`,
-  commits no lockfile and has not installed yet raises nothing, and a range like
-  `"^6.0.0"` cannot be resolved to a version at all. The behavioural checks are
-  unaffected — they look at hooks, artefacts and content, not at declared versions —
-  and `--verify keyv@6.0.0` settles any single pin. This was found by scanning a
-  hand-written `package.json` through the one-liner and getting a clean result.
+- **A declared range cannot be resolved to a version.** With a lockfile or an installed
+  tree, versions are exact and a hit is HIGH. Without either, a `package.json` is all
+  there is: an exact pin such as `"keyv": "6.0.0"` is reported at MEDIUM, because a pin
+  is intent rather than evidence, but `"^6.0.0"` names no version at all. Ranges are
+  reported only when the package belongs to an affected family, at INFO, as a prompt to
+  check rather than a claim — resolving one properly needs a registry, which this tool
+  deliberately does not consult during a scan. `--verify keyv@6.0.0` settles a single
+  version, and committing a lockfile settles all of them. Unscoped names that appear on
+  the compromised list only per-version, `keyv` among them, produce nothing from a range
+  at all: `iocs/packages-families.txt` lists the `@keyv/` and `@cacheable/` scopes, not
+  the bare name.
 - **Detection is artefact-based.** A repacked payload with new filenames and a new
   hash evades `malicious-file` and `hash-match`. The behavioural checks —
   `install-hook`, `ide-persistence`, `publish-manifest`, `signature` — are the

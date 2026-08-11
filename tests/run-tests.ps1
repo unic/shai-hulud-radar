@@ -60,6 +60,16 @@ function Assert-Count {
 	if ($got -eq $Expected) { Ok $Desc } else { Bad $Desc "expected $Expected, got $got" }
 }
 
+# The check may fire; this particular finding must not. Asking "did the check fire at
+# all" is a different question, and answering it where the check legitimately fires
+# elsewhere in the same report gives a failure that reads like a regression.
+function Assert-Lacks {
+	param($Report, [string]$Check, [string]$Substring, [string]$Desc)
+	if ($null -eq $Report) { Bad $Desc 'report did not parse as JSON'; return }
+	$hit = $Report.findings | Where-Object { $_.check -eq $Check -and ($_.detail -like "*$Substring*" -or $_.location -like "*$Substring*") }
+	if ($hit) { Bad $Desc "check=$Check containing '$Substring' should not be reported" } else { Ok $Desc }
+}
+
 Write-Output '== 1. self-check: the scanner runs and reports valid JSON'
 $r = Invoke-Scan (Join-Path $Cases 'clean-project')
 if ($null -ne $r -and $r.tool -eq 'shai-hulud-radar') { Ok 'JSON envelope emitted' } else { Bad 'JSON envelope emitted' }
@@ -552,6 +562,33 @@ foreach ($psFile in $psFiles) {
 }
 
 Write-Output ''
+Write-Output '== 14b. declared dependencies, where no lockfile resolves them'
+# A manifest with no lockfile and no node_modules used to scan clean even when it
+# pinned a compromised version exactly. Declared is graded below installed, because a
+# declaration is intent rather than evidence: an exact pin is MEDIUM, and a range is
+# INFO because it cannot be resolved to a version without a registry.
+$r = Invoke-Scan (Join-Path $Cases 'declared-only/pretty')
+Assert-Has $r 'compromised-version' 'keyv@6.0.0 is a known compromised release, pinned exactly' 'an exact pin with no lockfile is reported'
+Assert-Has $r 'compromised-version' 'flat-cache@6.1.24' 'devDependencies are read too'
+Assert-Has $r 'compromised-version' 'declared rather than installed' 'the detail says the version is declared, not resolved'
+Assert-Has $r 'affected-family' '@onereach/sdk is declared as' 'a range in an affected family is reported'
+Assert-Count $r 'high' 0 'nothing is reported at HIGH: no lockfile resolved anything here'
+Assert-Count $r 'medium' 2 'the two exact pins are the only MEDIUM findings'
+Assert-Lacks $r 'compromised-version' 'left-pad' 'a pin that is not on the compromised list stays quiet'
+
+# Minified, to prove the walk is structural. A line scan puts the manifest's own
+# version and a dependency range on the same line and mis-associates them.
+$r = Invoke-Scan (Join-Path $Cases 'declared-only/minified')
+Assert-Has $r 'compromised-version' 'keyv@6.0.0 is a known compromised release, pinned exactly' 'a minified manifest resolves its pins identically'
+Assert-Has $r 'affected-family' '@keyv/redis is declared as' 'a scoped range in an affected family is reported'
+
+# A lockfile is authoritative, so the manifest beside it must not be read a second
+# time — the same package would otherwise appear at HIGH and MEDIUM at once.
+$r = Invoke-Scan (Join-Path $Cases 'infected-2026-08')
+Assert-Has $r 'compromised-version' 'remove it and the lockfile entry' 'with a lockfile present the finding stays at HIGH'
+Assert-Lacks $r 'compromised-version' 'pinned exactly in this manifest' 'a manifest beside a lockfile is not graded a second time'
+
+Write-Output ''
 Write-Output '== 15. engine age'
 # An old engine reports clean because its checks predate the wave, so the age of the
 # tool is part of the result. No network and no file dates are involved: the age comes
@@ -700,7 +737,7 @@ if ((Get-Command git -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath
 			'lockfile-variants', 'lockfile-variants/pnpm', 'lockfile-variants/npm-minified-v1',
 			'lockfile-variants/npm-minified-v3', 'app-bundles/infected', 'app-bundles/clean',
 			'app-bundles/dated', 'app-bundles/sdk-noise', 'false-positives', 'npm-cache',
-			'broken-git/package.json', 'fake-ps.sh')) {
+			'broken-git/package.json', 'fake-ps.sh', 'declared-only/pretty', 'declared-only/minified')) {
 		if (Test-Path -LiteralPath (Join-Path $Cases $fixture)) {
 			Ok "fixture $fixture is present"
 		} else {
