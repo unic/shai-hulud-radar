@@ -127,8 +127,41 @@ jobs:
           docker build -q -f tests/Dockerfile.pwsh -t hulud-radar-pwsh .
           docker run --rm -v "$PWD:/w" -w /w hulud-radar-pwsh
 
+      - name: Decide whether this run may publish
+        id: mode
+        run: |
+          set -euo pipefail
+          # Never publish from anything but main. A pull request reaches the gate below
+          # with neither artefact present, and without this it would tag and push from a
+          # branch. Separate from the gate because the registry login sits between the
+          # two: a fork's pull request has no packages token, and logging in there would
+          # fail a run whose whole job is the two suites.
+          if [ "${GITHUB_EVENT_NAME:-}" = 'pull_request' ] || \
+             { [ "${GITHUB_EVENT_NAME:-}" = 'push' ] && [ "${GITHUB_REF:-}" != 'refs/heads/main' ]; }; then
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            echo "not a publishing run (event=${GITHUB_EVENT_NAME:-?}, ref=${GITHUB_REF:-?}) — the validations and both suites above are the whole job."
+          else
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Log in to GitHub Container Registry
+        if: steps.mode.outputs.publish == 'true'
+        # Before the gate, not after it. The gate asks the registry whether the image
+        # already exists, and this organisation keeps GHCR packages private, so an
+        # unauthenticated `docker manifest inspect` answers "unauthorized" rather than
+        # "here it is" — indistinguishable from "missing" through an exit code. The gate
+        # would then rebuild and re-push on every single run to main, and one version
+        # tag would end up carrying changing content, which is the traceability failure
+        # that pinning tags exists to prevent.
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Decide what is still missing for this version
         id: gate
+        if: steps.mode.outputs.publish == 'true'
         env:
           TAG: ${{ steps.version.outputs.tag }}
           VERSION: ${{ steps.version.outputs.version }}
@@ -144,30 +177,24 @@ jobs:
           release=false
           image=false
 
-          # Never publish from anything but main. A pull request reaches this step with
-          # neither artefact present, and without this guard it would tag and push from
-          # a branch.
-          if [ "${GITHUB_EVENT_NAME:-}" = 'pull_request' ] || \
-             { [ "${GITHUB_EVENT_NAME:-}" = 'push' ] && [ "${GITHUB_REF:-}" != 'refs/heads/main' ]; }; then
-            echo "not a publishing run (event=${GITHUB_EVENT_NAME:-?}, ref=${GITHUB_REF:-?}) — the validations and both suites above are the whole job."
+          # Gate on the Release, not on the tag. A tag that exists without a Release is
+          # a half-finished run, and the next push should finish it rather than skip it
+          # for ever.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "$TAG is already released."
           else
-            # Gate on the Release, not on the tag. A tag that exists without a Release
-            # is a half-finished run, and the next push should finish it rather than
-            # skip it for ever.
-            if gh release view "$TAG" >/dev/null 2>&1; then
-              echo "$TAG is already released."
-            else
-              release=true
-              echo "$TAG has no release yet — cutting one."
-            fi
-            # docker manifest inspect needs no local pull and no buildx, so this costs
-            # one request whether or not anything follows.
-            if docker manifest inspect "$IMAGE:$VERSION" >/dev/null 2>&1; then
-              echo "$IMAGE:$VERSION is already published."
-            else
-              image=true
-              echo "$IMAGE:$VERSION is missing — building it."
-            fi
+            release=true
+            echo "$TAG has no release yet — cutting one."
+          fi
+
+          # Authenticated by the step above, so "unauthorized" cannot masquerade as
+          # "missing". Needs no local pull and no buildx, so it costs one request
+          # whether or not anything follows.
+          if docker manifest inspect "$IMAGE:$VERSION" >/dev/null 2>&1; then
+            echo "$IMAGE:$VERSION is already published."
+          else
+            image=true
+            echo "$IMAGE:$VERSION is missing — building it."
           fi
 
           echo "release=$release" >> "$GITHUB_OUTPUT"
@@ -281,14 +308,6 @@ jobs:
             dist/shai-hulud-radar-"$VERSION".tar.gz.sha256 \
             dist/shai-hulud-radar-"$VERSION".zip \
             dist/shai-hulud-radar-"$VERSION".zip.sha256
-
-      - name: Log in to GitHub Container Registry
-        if: steps.gate.outputs.image == 'true'
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set up QEMU
         if: steps.gate.outputs.image == 'true'

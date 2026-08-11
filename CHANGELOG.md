@@ -72,6 +72,14 @@ a copy that has fallen behind says so.
   either can be published on its own and a failure in one is recoverable by the next
   run. A publish step that cannot be retried is not a publish step.
 
+  The registry login runs *before* that question, which matters more than it looks:
+  this organisation keeps GHCR packages private, so an unauthenticated
+  `docker manifest inspect` answers `unauthorized`, and an exit code cannot tell that
+  from "missing". The gate would have rebuilt and re-pushed on every run to `main`,
+  leaving one version tag carrying changing content — the traceability failure that
+  pinning tags exists to prevent. Deciding whether a run may publish is now its own
+  step, so a fork's pull request never attempts a login it has no token for.
+
 - **The README overstated where versions come from.** It listed `package.json` among
   the sources of exact `name@version` matches. A `package.json` contributes only its
   own top-level `name` and `version` — useful when scanning a checkout of a
